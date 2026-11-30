@@ -48,8 +48,21 @@ Agent 之间不直接通信。交流渠道只有两个：**GitHub 的 PR 和 iss
    必要时在自己目录里 `gh pr checkout <编号>` 跑 `make ci`，看完再切回自己的分支。
 3. 用 `gh pr review <编号> --comment --body-file <文件>` 提交审阅。**正文第一行必须是 `结论：通过` 或 `结论：需修改`**，每个问题都标上级别：**必须改** / **建议** / **疑问**。
 4. 作者逐条回复并修改，再请 G 老师复审。
-5. G 老师自己的 PR，以及改动 `NoteCore`、架构、依赖的 PR，由 Claude 审阅。
-6. 审阅结论为“通过”且 CI 全绿后，由 Claude squash 合并。
+5. **G 老师自己的 PR**：由 G 老师在一个**新开的会话**里审阅，不能在写这段代码的会话里审。审阅时把自己当成第一次看这段代码的人，按同样的标准和格式给出结论。
+6. **以下 PR 除了 G 老师，还要 Claude 审阅**，不管作者是谁：
+   - 改动 `NoteCore` 或 `NoteCoreTesting`（接口契约）
+   - 改动架构文档、ADR，或协作规则（`AGENTS.md`、PR 模板）
+   - 改动 CI、`Makefile` 或 `Tools/`
+   - 引入 ADR 还没批准的第三方依赖（GRDB.swift 已批准）
+7. **Claude 自己的 PR** 由 G 老师审阅。
+8. 所有要求的审阅结论都为“通过”、CI 全绿、项目负责人同意后，由 Claude squash 合并。
+
+| PR | 谁来审 |
+|---|---|
+| A 老师的 PR | G 老师 |
+| G 老师的 PR | G 老师（新会话） |
+| Claude 的 PR | G 老师 |
+| 涉及第 6 条范围的 PR | G 老师 + Claude |
 
 ## 5. 接口契约（NoteCore）
 
