@@ -1,9 +1,172 @@
+import Foundation
+import GRDB
 import NoteCore
 
-/// NoteStore —— SQLite（GRDB）数据库、迁移、附件和手写数据的存储（第 5 节）
-///
-/// 负责人：G 老师。相关任务：G-01、G-04。
-/// 设计说明见 docs/02-技术架构.md。这个文件只是占位，开工时可以删掉。
-public enum NoteStoreModule {
-    public static let owner = "G 老师"
+/// 使用文件库时请为每个笔记库复用一个实例，订阅和读写共享同一个连接池。
+public struct GRDBNoteRepository: NoteRepository {
+    let writer: any DatabaseWriter
+
+    public init(databaseURL: URL) throws {
+        let pool = try DatabasePool(path: databaseURL.path)
+        // DatabasePool 使用 WAL。每次提交都同步日志，包括尚未 checkpoint 的最近一次编辑。
+        try pool.writeWithoutTransaction { try $0.execute(sql: "PRAGMA synchronous = FULL") }
+        try self.init(writer: pool)
+    }
+
+    public static func inMemory() throws -> Self {
+        try Self(writer: DatabaseQueue())
+    }
+
+    private init(writer: any DatabaseWriter) throws {
+        try StoreSchema.migrate(writer)
+        self.writer = writer
+    }
+
+    public func save(_ notebook: Notebook) async throws {
+        try await writer.write { db in
+            try db.execute(
+                literal: """
+                    INSERT INTO notebooks (id, parentID, name, sortKey, updatedAt, deletedAt)
+                    VALUES (\(notebook.id), \(notebook.parentID), \(notebook.name), \(notebook.sortKey),
+                        \(Date.now.timeIntervalSinceReferenceDate), \(notebook.deletedAt?.timeIntervalSinceReferenceDate))
+                    ON CONFLICT(id) DO UPDATE SET parentID = excluded.parentID, name = excluded.name,
+                        sortKey = excluded.sortKey, updatedAt = excluded.updatedAt, deletedAt = excluded.deletedAt
+                    """)
+        }
+    }
+
+    public func create(_ note: Note, blocks: [Block]) async throws {
+        try await writer.write { db in
+            let now = Date.now.timeIntervalSinceReferenceDate
+            try db.execute(
+                literal: """
+                    INSERT INTO notes (id, notebookID, kind, title, isPinned, isLocked, createdAt, updatedAt, deletedAt)
+                    VALUES (\(note.id), \(note.notebookID), \(note.kind.rawValue), \(note.title), \(note.isPinned),
+                        \(note.isLocked), \(note.createdAt.timeIntervalSinceReferenceDate), \(now),
+                        \(note.deletedAt?.timeIntervalSinceReferenceDate))
+                    ON CONFLICT(id) DO NOTHING
+                    """)
+            guard db.changesCount == 1 else { throw NoteCoreError.invalid("笔记已存在：\(note.id)") }
+            try Self.insertTags(db, note)
+            for block in blocks {
+                try Self.saveBlock(db, block, to: note.id, at: now, inserting: true)
+            }
+        }
+    }
+
+    public func update(_ note: Note) async throws {
+        try await writer.write { db in
+            try db.execute(
+                literal: """
+                    UPDATE notes SET notebookID = \(note.notebookID), kind = \(note.kind.rawValue), title = \(note.title),
+                        isPinned = \(note.isPinned), isLocked = \(note.isLocked), updatedAt = \(Date.now.timeIntervalSinceReferenceDate)
+                    WHERE id = \(note.id)
+                    """)
+            guard db.changesCount == 1 else { throw NoteCoreError.notFound(note.id) }
+            try db.execute(literal: "DELETE FROM note_tags WHERE noteID = \(note.id)")
+            try Self.insertTags(db, note)
+        }
+    }
+
+    private static func insertTags(_ db: Database, _ note: Note) throws {
+        for tag in Set(note.tags.compactMap(Tag.normalize)) {
+            try db.execute(
+                literal: """
+                    INSERT INTO note_tags (noteID, tag) VALUES (\(note.id), \(tag.precomposedStringWithCanonicalMapping))
+                    """)
+        }
+    }
+
+    public func apply(_ changes: BlockChangeSet, to note: NoteID) async throws {
+        try await writer.write { db in
+            try Self.requireNote(db, note)
+            guard !changes.isEmpty else { return }
+            let now = Date.now.timeIntervalSinceReferenceDate
+            for block in changes.upserts {
+                try Self.saveBlock(db, block, to: note, at: now, inserting: false)
+            }
+            for id in changes.deletions {
+                // UNION 去重，祖先和子孙同时被删或父链成环时，每个活块只递增一次。
+                try db.execute(
+                    literal: """
+                        WITH RECURSIVE subtree(id) AS (
+                            SELECT id FROM blocks WHERE id = \(id) AND noteID = \(note)
+                            UNION
+                            SELECT b.id FROM blocks b JOIN subtree s ON b.parentID = s.id WHERE b.noteID = \(note)
+                        )
+                        UPDATE blocks SET deletedAt = \(now), updatedAt = \(now), version = version + 1
+                        WHERE id IN subtree AND deletedAt IS NULL
+                        """)
+            }
+            try db.execute(literal: "UPDATE notes SET updatedAt = \(now) WHERE id = \(note)")
+        }
+    }
+
+    private static func saveBlock(_ db: Database, _ block: Block, to note: NoteID, at time: Double, inserting: Bool)
+        throws
+    {
+        guard block.noteID == note else { throw NoteCoreError.blockNoteMismatch(block: block.id, expected: note) }
+        let content = try JSONEncoder().encode(block.content)
+        var sql: SQL = """
+            INSERT INTO blocks (id, noteID, parentID, sortKey, content, updatedAt, version)
+            VALUES (\(block.id), \(note), \(block.parentID), \(block.sortKey), \(content), \(time), 1)
+            ON CONFLICT(id)
+            """
+        if inserting {
+            sql += " DO NOTHING"
+        } else {
+            sql += """
+                 DO UPDATE SET parentID = excluded.parentID, sortKey = excluded.sortKey, content = excluded.content,
+                    updatedAt = excluded.updatedAt, version = blocks.version + 1, deletedAt = NULL
+                WHERE blocks.noteID = excluded.noteID
+                """
+        }
+        try db.execute(literal: sql)
+        guard db.changesCount == 1 else {
+            if inserting { throw NoteCoreError.invalid("块已存在：\(block.id)") }
+            throw NoteCoreError.blockNoteMismatch(block: block.id, expected: note)
+        }
+        if !inserting { try db.execute(literal: "DELETE FROM links WHERE sourceBlock = \(block.id)") }
+        for link in block.content.richText?.noteLinks ?? [] {
+            try db.execute(
+                literal: """
+                    INSERT INTO links (sourceBlock, targetNote, targetBlock) VALUES (\(block.id), \(link.note), \(link.block))
+                    """)
+        }
+    }
+
+    static func requireNote(_ db: Database, _ id: NoteID) throws {
+        guard try Bool.fetchOne(db, sql: "SELECT EXISTS(SELECT 1 FROM notes WHERE id = ?)", arguments: [id]) == true
+        else {
+            throw NoteCoreError.notFound(id)
+        }
+    }
+
+    public func moveToTrash(_ id: NoteID) async throws {
+        try await writer.write { db in
+            try Self.requireNote(db, id)
+            try db.execute(
+                literal: """
+                    UPDATE notes SET deletedAt = \(Date.now.timeIntervalSinceReferenceDate) WHERE id = \(id) AND deletedAt IS NULL
+                    """)
+        }
+    }
+
+    public func restore(_ id: NoteID) async throws {
+        try await writer.write { db in
+            try Self.requireNote(db, id)
+            try db.execute(
+                literal: """
+                    UPDATE notes SET deletedAt = NULL, updatedAt = \(Date.now.timeIntervalSinceReferenceDate)
+                    WHERE id = \(id) AND deletedAt IS NOT NULL
+                    """)
+        }
+    }
+
+    public func deletePermanently(_ id: NoteID) async throws {
+        try await writer.write { db in
+            try db.execute(literal: "DELETE FROM notes WHERE id = \(id)")
+            guard db.changesCount == 1 else { throw NoteCoreError.notFound(id) }
+        }
+    }
 }
