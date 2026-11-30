@@ -18,7 +18,7 @@ G 老师好！
 
 ## 项目位置
 
-代码在 `/Users/shenxinyu/Documents/my_code/AI·Note`。开工前请先读：
+代码在私有仓库 https://github.com/shenxinyu521/ai-note （需要先把你加为协作者）。开工前请先读：
 
 1. `README.md`：怎么跑起来、代码结构
 2. `docs/02-技术架构.md`：**重点读**第 1 节（关键决策）、第 5 节（存储）、第 6 节（接口契约）、第 10–11 节（搜索、同步）
