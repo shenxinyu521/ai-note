@@ -69,7 +69,7 @@ private struct AppShellCommands: Commands {
 
             Button(selected?.isPinned == true ? "取消置顶" : "置顶笔记") {
                 guard let model, let selected else { return }
-                Task { await model.togglePin(selected) }
+                Task { await model.togglePin(selected.id) }
             }
             .keyboardShortcut("p", modifiers: [.command, .shift])
             .disabled(selected == nil || selected?.isTrashed == true)
@@ -77,7 +77,7 @@ private struct AppShellCommands: Commands {
             if selected?.isTrashed == true {
                 Button("恢复笔记") {
                     guard let model, let selected else { return }
-                    Task { await model.restore(selected) }
+                    Task { await model.restore(selected.id) }
                 }
                 .keyboardShortcut("r", modifiers: [.command, .shift])
 
@@ -87,7 +87,7 @@ private struct AppShellCommands: Commands {
             } else {
                 Button("移至废纸篓") {
                     guard let model, let selected else { return }
-                    Task { await model.moveToTrash(selected) }
+                    Task { await model.moveToTrash(selected.id) }
                 }
                 .keyboardShortcut(.delete, modifiers: [.command, .shift])
                 .disabled(selected == nil)

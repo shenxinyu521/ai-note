@@ -1,0 +1,382 @@
+import AppKit
+import Foundation
+import NoteCore
+import Testing
+
+@testable import NotesApp
+
+// MARK: - 确定性异步测试桩
+
+private actor AsyncGate {
+    private var reached = false
+    private var opened = false
+    private var reachedWaiters: [CheckedContinuation<Void, Never>] = []
+    private var openWaiters: [CheckedContinuation<Void, Never>] = []
+
+    func enterAndWait() async {
+        reached = true
+        for waiter in reachedWaiters { waiter.resume() }
+        reachedWaiters.removeAll()
+        if !opened {
+            await withCheckedContinuation { openWaiters.append($0) }
+        }
+    }
+
+    func waitUntilEntered() async {
+        if !reached {
+            await withCheckedContinuation { reachedWaiters.append($0) }
+        }
+    }
+
+    func open() {
+        opened = true
+        for waiter in openWaiters { waiter.resume() }
+        openWaiters.removeAll()
+    }
+}
+
+private actor ControlledRepository: NoteRepository {
+    private let base: InMemoryRepository
+    private var blockStreamGates: [NoteID: AsyncGate] = [:]
+    private var backlinkGates: [NoteID: AsyncGate] = [:]
+    private var updateGate: AsyncGate?
+
+    init(base: InMemoryRepository) {
+        self.base = base
+    }
+
+    func gateBlocks(of noteID: NoteID, gate: AsyncGate) {
+        blockStreamGates[noteID] = gate
+    }
+
+    func gateBacklinks(to noteID: NoteID, gate: AsyncGate) {
+        backlinkGates[noteID] = gate
+    }
+
+    func gateNextUpdate(_ gate: AsyncGate?) {
+        updateGate = gate
+    }
+
+    func notebooks() async throws -> [Notebook] { try await base.notebooks() }
+    func notes(in query: NoteQuery) async throws -> [Note] { try await base.notes(in: query) }
+    func note(_ id: NoteID) async throws -> Note? { try await base.note(id) }
+    func blocks(of note: NoteID) async throws -> [Block] { try await base.blocks(of: note) }
+
+    func backlinks(to note: NoteID) async throws -> [LinkHit] {
+        if let gate = backlinkGates[note] {
+            await gate.enterAndWait()
+        }
+        return try await base.backlinks(to: note)
+    }
+
+    func save(_ notebook: Notebook) async throws { try await base.save(notebook) }
+    func create(_ note: Note, blocks: [Block]) async throws { try await base.create(note, blocks: blocks) }
+
+    func update(_ note: Note) async throws {
+        if let gate = updateGate {
+            updateGate = nil
+            await gate.enterAndWait()
+        }
+        try await base.update(note)
+    }
+
+    func apply(_ changes: BlockChangeSet, to note: NoteID) async throws {
+        try await base.apply(changes, to: note)
+    }
+
+    func moveToTrash(_ id: NoteID) async throws { try await base.moveToTrash(id) }
+    func restore(_ id: NoteID) async throws { try await base.restore(id) }
+    func deletePermanently(_ id: NoteID) async throws { try await base.deletePermanently(id) }
+
+    nonisolated func observeNotes(_ query: NoteQuery) -> AsyncStream<[Note]> {
+        base.observeNotes(query)
+    }
+
+    nonisolated func observeBlocks(of note: NoteID) -> AsyncStream<[Block]> {
+        let baseStream = base.observeBlocks(of: note)
+        return AsyncStream { continuation in
+            let task = Task {
+                if let gate = await self.blockStreamGate(for: note) {
+                    await gate.enterAndWait()
+                }
+                for await blocks in baseStream {
+                    continuation.yield(blocks)
+                }
+                continuation.finish()
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+
+    private func blockStreamGate(for note: NoteID) -> AsyncGate? {
+        blockStreamGates[note]
+    }
+}
+
+private actor ControlledSearchService: SearchService {
+    private let base: InMemorySearchService
+    private var gates: [String: AsyncGate] = [:]
+    private var errors: [String: Error] = [:]
+
+    init(repository: any NoteRepository) {
+        self.base = InMemorySearchService(repository: repository)
+    }
+
+    func gate(query: String, with gate: AsyncGate, error: Error? = nil) {
+        gates[query] = gate
+        errors[query] = error
+    }
+
+    func search(_ query: SearchQuery) async throws -> [SearchHit] {
+        if let gate = gates[query.text] {
+            await gate.enterAndWait()
+        }
+        if let error = errors[query.text] {
+            throw error
+        }
+        return try await base.search(query)
+    }
+}
+
+private struct DummySearchError: Error {}
+
+// MARK: - 回归测试
+
+@Suite("AppShellModel 审阅回归测试")
+@MainActor
+struct AppShellModelTests {
+    private func makeFixture() async throws -> (
+        repo: InMemoryRepository,
+        controlled: ControlledRepository,
+        search: ControlledSearchService,
+        model: AppShellModel,
+        noteA: Note,
+        noteB: Note,
+        todoA: Block
+    ) {
+        let repo = InMemoryRepository()
+        let notebook = Notebook(name: "测试笔记本", sortKey: SortKey.between(nil, nil))
+        try await repo.save(notebook)
+
+        let noteA = Note(notebookID: notebook.id, title: "笔记甲", isPinned: false)
+        let noteB = Note(notebookID: notebook.id, title: "笔记乙", isPinned: false)
+        let todoA = Block(
+            noteID: noteA.id,
+            sortKey: SortKey.between(nil, nil),
+            content: .todo(checked: false, text: "甲的待办")
+        )
+        let linkFromBToA = Block(
+            noteID: noteB.id,
+            sortKey: SortKey.between(nil, nil),
+            content: .paragraph(
+                RichText(runs: [
+                    TextRun("引用 "),
+                    TextRun("笔记甲", marks: [.noteLink(noteA.id, blockID: nil)]),
+                ]))
+        )
+        try await repo.create(noteA, blocks: [todoA])
+        try await repo.create(noteB, blocks: [linkFromBToA])
+
+        let controlled = ControlledRepository(base: repo)
+        let search = ControlledSearchService(repository: controlled)
+        let deps = AppDependencies(
+            repository: controlled,
+            search: search,
+            attachments: InMemoryAttachmentStore(),
+            ink: InMemoryInkStore()
+        )
+        let model = AppShellModel(dependencies: deps, titleDebounceDuration: .milliseconds(300))
+        model.selectedNoteID = noteA.id
+        return (repo, controlled, search, model, noteA, noteB, todoA)
+    }
+
+    @Test("1. 中文选词上屏后在防抖窗口内立即切换再返回，标题保留且落库")
+    func quickSwitchAfterChineseCommitPreservesTitle() async throws {
+        let (repo, _, _, model, noteA, noteB, _) = try await makeFixture()
+
+        // 用真实 AppKit NSWindow + NSTextField + Field Editor 模拟中文输入法组合态与选词上屏
+        let field = NSTextField(string: noteA.title)
+        let coordinator = TitleTextField.Coordinator(
+            noteID: noteA.id,
+            onConfirmedChange: { noteID, text in model.editTitle(of: noteID, to: text) },
+            onCommit: { noteID, text in Task { await model.commitTitle(of: noteID, to: text) } }
+        )
+        field.delegate = coordinator
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 400, height: 80),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        window.contentView?.addSubview(field)
+        window.makeFirstResponder(field)
+
+        let editor = try #require(field.currentEditor() as? NSTextView)
+
+        // 拼音/五笔/手写组合态期间（hasMarkedText == true）：不写入草稿、不截断回车
+        editor.setMarkedText(
+            "zhongwen",
+            selectedRange: NSRange(location: 8, length: 0),
+            replacementRange: NSRange(location: 0, length: editor.string.utf16.count)
+        )
+        #expect(editor.hasMarkedText())
+        #expect(
+            coordinator.control(field, textView: editor, doCommandBy: #selector(NSResponder.insertNewline(_:))) == false
+        )
+        #expect(model.pendingTitleDrafts[noteA.id] == nil)
+        #expect(try await repo.note(noteA.id)?.title == "笔记甲")
+
+        // 中文选词上屏（insertText 结束组合态），不按回车，在 300ms 内立即切到乙再切回甲
+        editor.insertText("中文标题", replacementRange: editor.markedRange())
+        #expect(!editor.hasMarkedText())
+        #expect(field.stringValue == "中文标题")
+        #expect(model.pendingTitleDrafts[noteA.id] == "中文标题")
+
+        model.selectedNoteID = noteB.id
+        model.selectedNoteID = noteA.id
+
+        // 切回甲时立刻显示新标题，等待异步落库后仓库也保留新标题
+        #expect(model.displayTitle(for: noteA) == "中文标题")
+        await model.waitForPendingMutations(of: noteA.id)
+        #expect(try await repo.note(noteA.id)?.title == "中文标题")
+    }
+
+    @Test("2. 延迟改名与置顶按序合并到最新状态，两者都保留")
+    func delayedRenameAndPinBothPreserved() async throws {
+        let (repo, controlled, _, model, noteA, _, _) = try await makeFixture()
+
+        // 阻塞第一次 update，制造改名与置顶并发重叠
+        let updateGate = AsyncGate()
+        await controlled.gateNextUpdate(updateGate)
+
+        model.editTitle(of: noteA.id, to: "改名后标题")
+        let pinTask = Task { await model.togglePin(noteA.id) }
+        await updateGate.waitUntilEntered()
+
+        // 在置顶写入尚未完成时触发标题立即提交
+        model.scheduleCommitPendingTitle(for: noteA.id)
+        await updateGate.open()
+        await pinTask.value
+        await model.waitForPendingMutations(of: noteA.id)
+
+        let saved = try await repo.note(noteA.id)
+        #expect(saved?.title == "改名后标题")
+        #expect(saved?.isPinned == true)
+    }
+
+    @Test("3. 切换笔记时延迟首批数据：不能勾改旧笔记待办，迟到的旧反向链接不覆盖新笔记")
+    func switchingNoteBlocksStaleTodoAndBacklinks() async throws {
+        let (repo, controlled, _, model, noteA, noteB, todoA) = try await makeFixture()
+
+        // 先加载甲的详情与反向链接
+        let detailATask = Task { await model.observeSelectedNoteDetail() }
+        while model.selectedBlocks.isEmpty || model.selectedBacklinks.isEmpty { await Task.yield() }
+        #expect(model.selectedBlocks.map(\.id) == [todoA.id])
+        #expect(model.selectedBacklinks.count == 1)
+        detailATask.cancel()
+
+        // 阻塞乙的首批块推送，同时让甲的一次反向链接读取迟到
+        let blockBGate = AsyncGate()
+        let lateBacklinkAGate = AsyncGate()
+        await controlled.gateBlocks(of: noteB.id, gate: blockBGate)
+        await controlled.gateBacklinks(to: noteA.id, gate: lateBacklinkAGate)
+
+        let lateBacklinkTask = Task { await model.refreshBacklinks(for: noteA.id) }
+        await lateBacklinkAGate.waitUntilEntered()
+
+        // 切到乙，启动乙的订阅（首批数据仍未到达）
+        model.selectedNoteID = noteB.id
+        let detailBTask = Task { await model.observeSelectedNoteDetail() }
+        await blockBGate.waitUntilEntered()
+
+        // 此时不应展示甲的块，也不应允许勾改甲的待办
+        #expect(model.isLoadingSelectedDetail)
+        #expect(model.selectedBlocks.isEmpty)
+        await model.toggleTodo(todoA)
+
+        let blocksOfA = try await repo.blocks(of: noteA.id)
+        if case .todo(let checked, _) = blocksOfA.first?.content {
+            #expect(checked == false)
+        } else {
+            Issue.record("未找到甲的待办块")
+        }
+
+        // 放行迟到的甲反向链接，不能覆盖乙的反向链接
+        await lateBacklinkAGate.open()
+        await lateBacklinkTask.value
+        #expect(model.selectedBacklinks.isEmpty)
+
+        // 放行乙的首批数据后正常展示乙的块
+        await blockBGate.open()
+        while model.isLoadingSelectedDetail { await Task.yield() }
+        #expect(model.selectedBlocks.allSatisfy { $0.noteID == noteB.id })
+        detailBTask.cancel()
+    }
+
+    @Test("4. 搜索乱序返回时，已取消的旧查询不覆盖新结果、选中项或错误提示")
+    func cancelledSearchCannotOverwriteNewerResults() async throws {
+        let (_, _, search, model, noteA, noteB, _) = try await makeFixture()
+
+        let gateA = AsyncGate()
+        await search.gate(query: "笔记甲", with: gateA)
+
+        model.searchText = "笔记甲"
+        let taskA = Task { await model.observeCurrentList() }
+        await gateA.waitUntilEntered()
+
+        // 切换查询为“笔记乙”，取消旧查询并让“乙”先完成
+        model.searchText = "笔记乙"
+        taskA.cancel()
+        let taskB = Task { await model.observeCurrentList() }
+        while model.notes.map(\.id) != [noteB.id] { await Task.yield() }
+        #expect(model.selectedNoteID == noteB.id)
+
+        // 放行已取消的“笔记甲”，不得覆盖列表、摘要和选中项
+        await gateA.open()
+        await taskA.value
+        #expect(model.notes.map(\.id) == [noteB.id])
+        #expect(model.selectedNoteID == noteB.id)
+        #expect(model.searchSnippets[noteA.id] == nil)
+        #expect(model.errorMessage == nil)
+
+        // 验证已取消的失败查询也不会污染错误提示
+        let gateErr = AsyncGate()
+        await search.gate(query: "出错查询", with: gateErr, error: DummySearchError())
+        model.searchText = "出错查询"
+        let taskErr = Task { await model.observeCurrentList() }
+        await gateErr.waitUntilEntered()
+
+        model.searchText = "笔记乙"
+        taskErr.cancel()
+        let taskB2 = Task { await model.observeCurrentList() }
+        while model.notes.map(\.id) != [noteB.id] { await Task.yield() }
+
+        await gateErr.open()
+        await taskErr.value
+        #expect(model.errorMessage == nil)
+        #expect(model.notes.map(\.id) == [noteB.id])
+
+        taskB.cancel()
+        taskB2.cancel()
+    }
+
+    @Test("5. 同段落内多个笔记链接各自绑定独立跳转目标")
+    func multipleNoteLinksInSameParagraphHaveDistinctTargets() {
+        let idA = UUID()
+        let idB = UUID()
+        let richText = RichText(runs: [
+            TextRun("同时参考 "),
+            TextRun("笔记甲", marks: [.noteLink(idA, blockID: nil)]),
+            TextRun(" 与 "),
+            TextRun("笔记乙", marks: [.noteLink(idB, blockID: nil)]),
+        ])
+
+        let attributed = RichTextRenderer.attributed(richText)
+        let linkedIDs = attributed.runs.compactMap { run -> NoteID? in
+            guard let url = run.link else { return nil }
+            return NoteLinkURL.noteID(from: url)
+        }
+        #expect(linkedIDs == [idA, idB])
+    }
+}

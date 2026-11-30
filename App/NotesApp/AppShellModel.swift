@@ -34,13 +34,30 @@ struct TagNode: Identifiable {
     let children: [TagNode]?
 }
 
+struct NoteBlocksState: Equatable {
+    let noteID: NoteID
+    let blocks: [Block]
+}
+
+struct NoteBacklinksState: Equatable {
+    let noteID: NoteID
+    let backlinks: [LinkHit]
+}
+
 @MainActor
 @Observable
 final class AppShellModel {
     let dependencies: AppDependencies
+    let titleDebounceDuration: Duration
 
     var selection: SidebarDestination? = .all
-    var selectedNoteID: NoteID?
+    var selectedNoteID: NoteID? {
+        didSet {
+            if let oldValue, oldValue != selectedNoteID {
+                scheduleCommitPendingTitle(for: oldValue)
+            }
+        }
+    }
     var sort: NoteQuery.Sort = .updatedDescending
     var kindFilter: NoteKind?
     var searchText: String = ""
@@ -51,16 +68,24 @@ final class AppShellModel {
     var searchSnippets: [NoteID: String] = [:]
     var allActiveNotes: [Note] = []
     var trashedNotes: [Note] = []
-    var selectedBlocks: [Block] = []
-    var selectedBacklinks: [LinkHit] = []
+    var pendingTitleDrafts: [NoteID: String] = [:]
+
+    private(set) var blocksState: NoteBlocksState?
+    private(set) var backlinksState: NoteBacklinksState?
 
     var pendingPermanentDelete: Note?
     var isPresentingNewNotebook: Bool = false
     var newNotebookParentID: NotebookID?
     var errorMessage: String?
 
-    init(dependencies: AppDependencies) {
+    @ObservationIgnored private var titleDebounceTasks: [NoteID: Task<Void, Never>] = [:]
+    @ObservationIgnored private var noteMutationTails: [NoteID: (id: UUID, task: Task<Void, Never>)] = [:]
+    @ObservationIgnored private var listQueryGeneration: UInt64 = 0
+    @ObservationIgnored private var backlinksGeneration: UInt64 = 0
+
+    init(dependencies: AppDependencies, titleDebounceDuration: Duration = .milliseconds(300)) {
         self.dependencies = dependencies
+        self.titleDebounceDuration = titleDebounceDuration
     }
 
     var activeDestination: SidebarDestination { selection ?? .all }
@@ -83,6 +108,21 @@ final class AppShellModel {
         return notes.first { $0.id == selectedNoteID }
             ?? allActiveNotes.first { $0.id == selectedNoteID }
             ?? trashedNotes.first { $0.id == selectedNoteID }
+    }
+
+    var selectedBlocks: [Block] {
+        guard let selectedNoteID, let blocksState, blocksState.noteID == selectedNoteID else { return [] }
+        return blocksState.blocks
+    }
+
+    var selectedBacklinks: [LinkHit] {
+        guard let selectedNoteID, let backlinksState, backlinksState.noteID == selectedNoteID else { return [] }
+        return backlinksState.backlinks
+    }
+
+    var isLoadingSelectedDetail: Bool {
+        guard let selectedNoteID else { return false }
+        return blocksState?.noteID != selectedNoteID
     }
 
     var pinnedCount: Int { allActiveNotes.count { $0.isPinned } }
@@ -139,13 +179,18 @@ final class AppShellModel {
         return build(prefix: nil)
     }
 
+    func displayTitle(for note: Note) -> String {
+        pendingTitleDrafts[note.id] ?? note.title
+    }
+
     func notebookName(for id: NotebookID) -> String? {
         notebooks.first { $0.id == id }?.name
     }
 
     func noteTitle(for id: NoteID) -> String {
         let title =
-            allActiveNotes.first { $0.id == id }?.title
+            pendingTitleDrafts[id]
+            ?? allActiveNotes.first { $0.id == id }?.title
             ?? trashedNotes.first { $0.id == id }?.title
             ?? ""
         return title.isEmpty ? "未命名笔记" : title
@@ -165,84 +210,101 @@ final class AppShellModel {
     // MARK: 数据加载与订阅
 
     func loadNotebooks() async {
-        do {
+        await perform("加载笔记本") {
             notebooks = try await dependencies.repository.notebooks()
-        } catch {
-            errorMessage = "加载笔记本失败：\(error.localizedDescription)"
         }
     }
 
     func observeAllActive() async {
         for await latest in dependencies.repository.observeNotes(NoteQuery(scope: .all)) {
+            guard !Task.isCancelled else { return }
             allActiveNotes = latest
             if let noteID = selectedNoteID {
-                selectedBacklinks = (try? await dependencies.repository.backlinks(to: noteID)) ?? []
+                Task { [weak self] in
+                    await self?.refreshBacklinks(for: noteID)
+                }
             }
         }
     }
 
     func observeTrash() async {
         for await latest in dependencies.repository.observeNotes(NoteQuery(scope: .trash)) {
+            guard !Task.isCancelled else { return }
             trashedNotes = latest
         }
     }
 
     func observeCurrentList() async {
+        listQueryGeneration &+= 1
+        let generation = listQueryGeneration
+        let expectedKey = scopeTaskKey
+        let query = currentQuery
         let trimmed = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        for await latest in dependencies.repository.observeNotes(currentQuery) {
+
+        func isCurrent() -> Bool {
+            !Task.isCancelled && listQueryGeneration == generation && scopeTaskKey == expectedKey
+        }
+
+        for await latest in dependencies.repository.observeNotes(query) {
+            guard isCurrent() else { return }
             if trimmed.isEmpty {
-                searchSnippets = [:]
-                notes = latest
+                applyListResult(notes: latest, snippets: [:], error: nil)
             } else {
-                await applySearch(trimmed, fallbackPool: latest)
+                do {
+                    let searchQuery = SearchQuery(trimmed, scope: query.scope, kinds: query.kinds)
+                    let hits = try await dependencies.search.search(searchQuery)
+                    guard isCurrent() else { return }
+                    var snippets: [NoteID: String] = [:]
+                    var orderedIDs: [NoteID] = []
+                    for hit in hits where snippets[hit.noteID] == nil {
+                        snippets[hit.noteID] = hit.snippet
+                        orderedIDs.append(hit.noteID)
+                    }
+                    let byID = Dictionary(uniqueKeysWithValues: latest.map { ($0.id, $0) })
+                    applyListResult(notes: orderedIDs.compactMap { byID[$0] }, snippets: snippets, error: nil)
+                } catch {
+                    guard isCurrent() else { return }
+                    applyListResult(notes: [], snippets: [:], error: "搜索失败：\(error.localizedDescription)")
+                }
             }
-            if let current = selectedNoteID, notes.contains(where: { $0.id == current }) {
-                continue
-            }
-            selectedNoteID = notes.first?.id
         }
     }
 
     func observeSelectedNoteDetail() async {
-        guard let noteID = selectedNoteID else {
-            selectedBlocks = []
-            selectedBacklinks = []
+        guard let targetID = selectedNoteID else {
+            blocksState = nil
+            backlinksState = nil
             return
         }
-        for await latest in dependencies.repository.observeBlocks(of: noteID) {
-            selectedBlocks = latest
-            selectedBacklinks = (try? await dependencies.repository.backlinks(to: noteID)) ?? []
+        for await latest in dependencies.repository.observeBlocks(of: targetID) {
+            guard !Task.isCancelled, selectedNoteID == targetID else { return }
+            blocksState = NoteBlocksState(noteID: targetID, blocks: latest)
+            await refreshBacklinks(for: targetID)
         }
     }
 
-    private func applySearch(_ queryText: String, fallbackPool: [Note]) async {
-        do {
-            let query = SearchQuery(
-                queryText,
-                scope: activeDestination.queryScope,
-                kinds: kindFilter.map { [$0] }
-            )
-            let hits = try await dependencies.search.search(query)
-            var snippets: [NoteID: String] = [:]
-            var orderedIDs: [NoteID] = []
-            for hit in hits {
-                if snippets[hit.noteID] == nil {
-                    snippets[hit.noteID] = hit.snippet
-                    orderedIDs.append(hit.noteID)
-                }
-            }
-            let byID = Dictionary(uniqueKeysWithValues: fallbackPool.map { ($0.id, $0) })
-            searchSnippets = snippets
-            notes = orderedIDs.compactMap { byID[$0] }
-        } catch {
-            errorMessage = "搜索失败：\(error.localizedDescription)"
+    func refreshBacklinks(for targetID: NoteID) async {
+        backlinksGeneration &+= 1
+        let generation = backlinksGeneration
+        guard let hits = try? await dependencies.repository.backlinks(to: targetID) else { return }
+        guard !Task.isCancelled, selectedNoteID == targetID, backlinksGeneration == generation else { return }
+        backlinksState = NoteBacklinksState(noteID: targetID, backlinks: hits)
+    }
+
+    private func applyListResult(notes newNotes: [Note], snippets: [NoteID: String], error: String?) {
+        searchSnippets = snippets
+        notes = newNotes
+        if let error { errorMessage = error }
+        if let current = selectedNoteID, newNotes.contains(where: { $0.id == current }) {
+            return
         }
+        selectedNoteID = newNotes.first?.id
     }
 
     // MARK: 用户操作
 
     func createNote(kind: NoteKind = .document) async {
-        do {
+        await perform("新建笔记") {
             let notebookID = try await resolveTargetNotebookID()
             var tags: Set<String> = []
             if case .tag(let tag) = activeDestination { tags.insert(tag) }
@@ -279,15 +341,13 @@ final class AppShellModel {
             if !searchText.isEmpty { searchText = "" }
             if let filter = kindFilter, filter != kind { kindFilter = nil }
             selectedNoteID = note.id
-        } catch {
-            errorMessage = "新建笔记失败：\(error.localizedDescription)"
         }
     }
 
     func createNotebook(name: String, parentID: NotebookID?) async {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        do {
+        await perform("新建笔记本") {
             let lastKey = notebooks.filter { $0.parentID == parentID }.last?.sortKey
             let notebook = Notebook(
                 parentID: parentID,
@@ -297,51 +357,119 @@ final class AppShellModel {
             try await dependencies.repository.save(notebook)
             await loadNotebooks()
             selection = .notebook(notebook.id)
-        } catch {
-            errorMessage = "新建笔记本失败：\(error.localizedDescription)"
         }
     }
 
-    func updateTitle(of note: Note, to newTitle: String) async {
-        guard note.title != newTitle, !note.isTrashed else { return }
-        var updated = note
-        updated.title = newTitle
-        await perform("更新标题") { try await dependencies.repository.update(updated) }
+    /// 记录已确认的标题草稿并启动归属模型的防抖保存；切换笔记不会取消该保存。
+    func editTitle(of noteID: NoteID, to newTitle: String) {
+        guard !trashedNotes.contains(where: { $0.id == noteID }) else { return }
+        pendingTitleDrafts[noteID] = newTitle
+        titleDebounceTasks[noteID]?.cancel()
+        titleDebounceTasks[noteID] = Task { [weak self] in
+            guard let self else { return }
+            try? await Task.sleep(for: self.titleDebounceDuration)
+            guard !Task.isCancelled else { return }
+            await self.scheduleCommitPendingTitle(for: noteID)?.value
+        }
     }
 
-    func togglePin(_ note: Note) async {
-        guard !note.isTrashed else { return }
-        var updated = note
-        updated.isPinned.toggle()
-        await perform("切换置顶") { try await dependencies.repository.update(updated) }
+    /// 立即提交已确认的标题（例如按下回车或失焦结束编辑时）。
+    func commitTitle(of noteID: NoteID, to newTitle: String) async {
+        guard !trashedNotes.contains(where: { $0.id == noteID }) else { return }
+        if pendingTitleDrafts[noteID] == nil,
+            allActiveNotes.first(where: { $0.id == noteID })?.title == newTitle
+        {
+            return
+        }
+        pendingTitleDrafts[noteID] = newTitle
+        await scheduleCommitPendingTitle(for: noteID)?.value
     }
 
-    func moveToTrash(_ note: Note) async {
-        await perform("移至废纸篓") { try await dependencies.repository.moveToTrash(note.id) }
+    /// 立即将指定笔记的待写标题草稿排入该笔记的串行写入队列。
+    @discardableResult
+    func scheduleCommitPendingTitle(for noteID: NoteID) -> Task<Void, Never>? {
+        titleDebounceTasks.removeValue(forKey: noteID)?.cancel()
+        guard let snapshotDraft = pendingTitleDrafts[noteID] else { return nil }
+        return enqueueNoteMutationTask(
+            for: noteID,
+            label: "更新标题",
+            transform: { [weak self] latest in
+                let targetTitle = self?.pendingTitleDrafts[noteID] ?? snapshotDraft
+                guard latest.title != targetTitle else {
+                    if self?.pendingTitleDrafts[noteID] == targetTitle {
+                        self?.pendingTitleDrafts[noteID] = nil
+                    }
+                    return false
+                }
+                latest.title = targetTitle
+                return true
+            },
+            onSaved: { [weak self] saved in
+                if self?.pendingTitleDrafts[noteID] == saved.title {
+                    self?.pendingTitleDrafts[noteID] = nil
+                }
+            }
+        )
     }
 
-    func restore(_ note: Note) async {
-        await perform("恢复笔记") { try await dependencies.repository.restore(note.id) }
+    func flushAllPendingTitles() {
+        for noteID in Array(pendingTitleDrafts.keys) {
+            scheduleCommitPendingTitle(for: noteID)
+        }
     }
 
-    func deletePermanently(_ note: Note) async {
-        await perform("永久删除") { try await dependencies.repository.deletePermanently(note.id) }
+    func waitForPendingMutations(of noteID: NoteID) async {
+        if let debounce = titleDebounceTasks[noteID] {
+            await debounce.value
+        }
+        while let tail = noteMutationTails[noteID]?.task {
+            await tail.value
+            if noteMutationTails[noteID]?.task == tail { break }
+        }
+    }
+
+    func togglePin(_ noteID: NoteID) async {
+        await enqueueNoteMutationTask(for: noteID, label: "切换置顶") { latest in
+            latest.isPinned.toggle()
+            return true
+        }.value
+    }
+
+    func moveToTrash(_ noteID: NoteID) async {
+        scheduleCommitPendingTitle(for: noteID)
+        await enqueueNoteActionTask(for: noteID, label: "移至废纸篓") { [dependencies] in
+            try await dependencies.repository.moveToTrash(noteID)
+        }.value
+    }
+
+    func restore(_ noteID: NoteID) async {
+        await enqueueNoteActionTask(for: noteID, label: "恢复笔记") { [dependencies] in
+            try await dependencies.repository.restore(noteID)
+        }.value
+    }
+
+    func deletePermanently(_ noteID: NoteID) async {
+        titleDebounceTasks.removeValue(forKey: noteID)?.cancel()
+        pendingTitleDrafts[noteID] = nil
+        await enqueueNoteActionTask(for: noteID, label: "永久删除") { [dependencies] in
+            try await dependencies.repository.deletePermanently(noteID)
+        }.value
     }
 
     func toggleTodo(_ block: Block) async {
-        guard case .todo(let checked, let text) = block.content else { return }
+        guard let currentID = selectedNoteID,
+            block.noteID == currentID,
+            blocksState?.noteID == currentID,
+            selectedNote?.isTrashed != true,
+            case .todo(let checked, let text) = block.content
+        else { return }
         var updated = block
         updated.content = .todo(checked: !checked, text: text)
         await perform("更新待办") {
-            try await dependencies.repository.apply(BlockChangeSet(upserts: [updated]), to: block.noteID)
-        }
-    }
-
-    private func perform(_ label: String, _ work: () async throws -> Void) async {
-        do {
-            try await work()
-        } catch {
-            errorMessage = "\(label)失败：\(error.localizedDescription)"
+            guard let latestNote = try await dependencies.repository.note(currentID),
+                !latestNote.isTrashed
+            else { return }
+            try await dependencies.repository.apply(BlockChangeSet(upserts: [updated]), to: currentID)
         }
     }
 
@@ -352,6 +480,56 @@ final class AppShellModel {
             searchText = ""
         }
         selectedNoteID = id
+    }
+
+    // MARK: 内部串行写入队列
+
+    @discardableResult
+    private func enqueueNoteMutationTask(
+        for noteID: NoteID,
+        label: String,
+        transform: @escaping @MainActor (inout Note) -> Bool,
+        onSaved: (@MainActor (Note) -> Void)? = nil
+    ) -> Task<Void, Never> {
+        enqueueNoteActionTask(for: noteID, label: label) { [self] in
+            guard var latest = try await dependencies.repository.note(noteID),
+                !latest.isTrashed
+            else {
+                pendingTitleDrafts[noteID] = nil
+                return
+            }
+            guard transform(&latest) else { return }
+            try await dependencies.repository.update(latest)
+            onSaved?(latest)
+        }
+    }
+
+    @discardableResult
+    private func enqueueNoteActionTask(
+        for noteID: NoteID,
+        label: String,
+        action: @escaping @MainActor () async throws -> Void
+    ) -> Task<Void, Never> {
+        let token = UUID()
+        let previous = noteMutationTails[noteID]?.task
+        let task = Task { @MainActor [weak self] in
+            await previous?.value
+            guard let self else { return }
+            await self.perform(label, action)
+            if self.noteMutationTails[noteID]?.id == token {
+                self.noteMutationTails[noteID] = nil
+            }
+        }
+        noteMutationTails[noteID] = (token, task)
+        return task
+    }
+
+    private func perform(_ label: String, _ work: () async throws -> Void) async {
+        do {
+            try await work()
+        } catch {
+            errorMessage = "\(label)失败：\(error.localizedDescription)"
+        }
     }
 
     private func resolveTargetNotebookID() async throws -> NotebookID {

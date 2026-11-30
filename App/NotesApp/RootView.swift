@@ -43,6 +43,7 @@ private struct AppShellView: View {
         .task { await model.observeTrash() }
         .task(id: model.scopeTaskKey) { await model.observeCurrentList() }
         .task(id: model.selectedNoteID) { await model.observeSelectedNoteDetail() }
+        .onDisappear { model.flushAllPendingTitles() }
         .alert("新建笔记本", isPresented: $model.isPresentingNewNotebook) {
             TextField("笔记本名称", text: $newNotebookName)
             Button("取消", role: .cancel) { newNotebookName = "" }
@@ -67,7 +68,7 @@ private struct AppShellView: View {
         ) { note in
             Button("取消", role: .cancel) {}
             Button("永久删除", role: .destructive) {
-                Task { await model.deletePermanently(note) }
+                Task { await model.deletePermanently(note.id) }
             }
         } message: { note in
             Text("“\(note.title.isEmpty ? "未命名笔记" : note.title)”将被永久删除，且无法恢复。")
@@ -129,21 +130,21 @@ private struct AppShellView: View {
             if let note = model.selectedNote {
                 if note.isTrashed {
                     Button {
-                        Task { await model.restore(note) }
+                        Task { await model.restore(note.id) }
                     } label: {
                         Label("恢复", systemImage: "arrow.uturn.backward")
                     }
                     .help("从废纸篓恢复（⇧⌘R）")
                 } else {
                     Button {
-                        Task { await model.togglePin(note) }
+                        Task { await model.togglePin(note.id) }
                     } label: {
                         Label(note.isPinned ? "取消置顶" : "置顶", systemImage: note.isPinned ? "pin.slash" : "pin")
                     }
                     .help(note.isPinned ? "取消置顶（⇧⌘P）" : "置顶（⇧⌘P）")
 
                     Button(role: .destructive) {
-                        Task { await model.moveToTrash(note) }
+                        Task { await model.moveToTrash(note.id) }
                     } label: {
                         Label("移至废纸篓", systemImage: "trash")
                     }

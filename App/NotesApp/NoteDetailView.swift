@@ -1,13 +1,57 @@
 import NoteCore
 import SwiftUI
 
+enum NoteLinkURL {
+    static let scheme = "ainote"
+    static let host = "note"
+
+    static func url(for noteID: NoteID) -> URL? {
+        URL(string: "\(scheme)://\(host)/\(noteID.uuidString)")
+    }
+
+    static func noteID(from url: URL) -> NoteID? {
+        guard url.scheme == scheme, url.host == host else { return nil }
+        return UUID(uuidString: url.lastPathComponent)
+    }
+}
+
+enum RichTextRenderer {
+    static func attributed(_ richText: RichText) -> AttributedString {
+        var result = AttributedString()
+        for run in richText.runs {
+            var part = AttributedString(run.text)
+            var intent = InlinePresentationIntent()
+            if run.marks.contains(.bold) { intent.insert(.stronglyEmphasized) }
+            if run.marks.contains(.italic) { intent.insert(.emphasized) }
+            if run.marks.contains(.code) { intent.insert(.code) }
+            if !intent.isEmpty { part.inlinePresentationIntent = intent }
+            if run.marks.contains(.strikethrough) { part.strikethroughStyle = .single }
+            if run.marks.contains(.underline) { part.underlineStyle = .single }
+
+            for mark in run.marks {
+                switch mark {
+                case .noteLink(let targetNoteID, _):
+                    part.link = NoteLinkURL.url(for: targetNoteID)
+                    part.foregroundColor = .accentColor
+                    part.underlineStyle = .single
+                case .link(let externalURL):
+                    part.link = externalURL
+                default:
+                    break
+                }
+            }
+            result += part
+        }
+        return result
+    }
+}
+
 struct NoteDetailView: View {
     @Bindable var model: AppShellModel
 
     var body: some View {
         if let note = model.selectedNote {
             NoteEditorPane(model: model, note: note)
-                .id(note.id)
         } else {
             ContentUnavailableView {
                 Label("未选择笔记", systemImage: "doc.text")
@@ -25,13 +69,6 @@ struct NoteDetailView: View {
 private struct NoteEditorPane: View {
     @Bindable var model: AppShellModel
     let note: Note
-    @State private var titleDraft: String
-
-    init(model: AppShellModel, note: Note) {
-        self.model = model
-        self.note = note
-        _titleDraft = State(initialValue: note.title)
-    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -53,12 +90,16 @@ private struct NoteEditorPane: View {
                 .frame(maxWidth: .infinity, alignment: .center)
             }
         }
-        .task(id: titleDraft) {
-            guard !note.isTrashed, titleDraft != note.title else { return }
-            try? await Task.sleep(for: .milliseconds(300))
-            guard !Task.isCancelled else { return }
-            await model.updateTitle(of: note, to: titleDraft)
-        }
+        .environment(
+            \.openURL,
+            OpenURLAction { url in
+                if let targetID = NoteLinkURL.noteID(from: url) {
+                    model.navigateToNote(targetID)
+                    return .handled
+                }
+                return .systemAction
+            }
+        )
     }
 
     private func trashBanner(for note: Note) -> some View {
@@ -67,7 +108,7 @@ private struct NoteEditorPane: View {
                 .font(.callout)
             Spacer()
             Button("恢复") {
-                Task { await model.restore(note) }
+                Task { await model.restore(note.id) }
             }
             Button("永久删除…", role: .destructive) {
                 model.pendingPermanentDelete = note
@@ -79,17 +120,24 @@ private struct NoteEditorPane: View {
     }
 
     private func headerSection(for note: Note) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let title = model.displayTitle(for: note)
+        return VStack(alignment: .leading, spacing: 8) {
             if note.isTrashed {
-                Text(note.title.isEmpty ? "未命名笔记" : note.title)
+                Text(title.isEmpty ? "未命名笔记" : title)
                     .font(.largeTitle.bold())
             } else {
-                TextField("标题", text: $titleDraft)
-                    .textFieldStyle(.plain)
-                    .font(.largeTitle.bold())
-                    .onSubmit {
-                        Task { await model.updateTitle(of: note, to: titleDraft) }
+                TitleTextField(
+                    noteID: note.id,
+                    title: title,
+                    placeholder: "标题",
+                    onConfirmedChange: { noteID, newTitle in
+                        model.editTitle(of: noteID, to: newTitle)
+                    },
+                    onCommit: { noteID, newTitle in
+                        Task { await model.commitTitle(of: noteID, to: newTitle) }
                     }
+                )
+                .fixedSize(horizontal: false, vertical: true)
             }
 
             HStack(spacing: 12) {
@@ -120,7 +168,11 @@ private struct NoteEditorPane: View {
     private func contentSection(for note: Note) -> some View {
         switch note.kind {
         case .document:
-            if model.selectedBlocks.isEmpty {
+            if model.isLoadingSelectedDetail {
+                ProgressView()
+                    .controlSize(.small)
+                    .padding(.vertical, 12)
+            } else if model.selectedBlocks.isEmpty {
                 Text("空白文档（完整 TextKit 2 编辑器将在 A-02 / M1 接入）")
                     .foregroundStyle(.tertiary)
             } else {
@@ -240,45 +292,8 @@ private struct NoteEditorPane: View {
     }
 
     private func richTextView(_ richText: RichText) -> some View {
-        let linkedNoteID = richText.noteLinks.first?.note
-        let textView = Text(Self.attributed(richText))
+        Text(RichTextRenderer.attributed(richText))
             .textSelection(.enabled)
-        return HStack(spacing: 4) {
-            textView
-            if let linkedNoteID {
-                Button {
-                    model.navigateToNote(linkedNoteID)
-                } label: {
-                    Image(systemName: "arrow.up.forward.square")
-                        .font(.caption)
-                }
-                .buttonStyle(.plain)
-                .help("跳转到关联笔记")
-            }
-        }
-    }
-
-    private static func attributed(_ richText: RichText) -> AttributedString {
-        var result = AttributedString()
-        for run in richText.runs {
-            var part = AttributedString(run.text)
-            var intent = InlinePresentationIntent()
-            if run.marks.contains(.bold) { intent.insert(.stronglyEmphasized) }
-            if run.marks.contains(.italic) { intent.insert(.emphasized) }
-            if run.marks.contains(.code) { intent.insert(.code) }
-            if !intent.isEmpty { part.inlinePresentationIntent = intent }
-            if run.marks.contains(.strikethrough) { part.strikethroughStyle = .single }
-            if run.marks.contains(.underline) { part.underlineStyle = .single }
-            if run.marks.contains(where: {
-                if case .noteLink = $0 { return true }
-                return false
-            }) {
-                part.foregroundColor = .accentColor
-                part.underlineStyle = .single
-            }
-            result += part
-        }
-        return result
     }
 
     private var backlinksSection: some View {

@@ -13,6 +13,7 @@ struct NoteListView: View {
                     ForEach(model.notes) { note in
                         NoteRowView(
                             note: note,
+                            displayTitle: model.displayTitle(for: note),
                             notebookName: model.notebookName(for: note.notebookID),
                             snippet: model.searchSnippets[note.id]
                         )
@@ -55,7 +56,7 @@ struct NoteListView: View {
     private func noteContextMenu(_ note: Note) -> some View {
         if note.isTrashed {
             Button("恢复笔记") {
-                Task { await model.restore(note) }
+                Task { await model.restore(note.id) }
             }
             Divider()
             Button("永久删除…", role: .destructive) {
@@ -63,11 +64,11 @@ struct NoteListView: View {
             }
         } else {
             Button(note.isPinned ? "取消置顶" : "置顶") {
-                Task { await model.togglePin(note) }
+                Task { await model.togglePin(note.id) }
             }
             Divider()
             Button("移至废纸篓", role: .destructive) {
-                Task { await model.moveToTrash(note) }
+                Task { await model.moveToTrash(note.id) }
             }
         }
     }
@@ -75,6 +76,7 @@ struct NoteListView: View {
 
 private struct NoteRowView: View {
     let note: Note
+    let displayTitle: String
     let notebookName: String?
     let snippet: String?
 
@@ -90,7 +92,7 @@ private struct NoteRowView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
-                Text(note.title.isEmpty ? "未命名笔记" : note.title)
+                Text(displayTitle.isEmpty ? "未命名笔记" : displayTitle)
                     .font(.headline)
                     .lineLimit(1)
             }

@@ -59,3 +59,24 @@ targets:
         INFOPLIST_KEY_NSHumanReadableCopyright: ""
         ENABLE_HARDENED_RUNTIME: YES
         ENABLE_USER_SCRIPT_SANDBOXING: YES
+  NotesAppTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - NotesAppTests
+    dependencies:
+      - target: NotesApp
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        SWIFT_VERSION: "6.0"
+        SWIFT_STRICT_CONCURRENCY: complete
+schemes:
+  NotesApp:
+    build:
+      targets:
+        NotesApp: all
+        NotesAppTests: [test]
+    test:
+      targets:
+        - NotesAppTests
