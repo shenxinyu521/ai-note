@@ -1,0 +1,26 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  check:
+    # 需要带 macOS 26+ SDK 的 Xcode。GitHub 托管的镜像跟不上时，换成自己的 Mac 作为 self-hosted runner。
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: 选择最新的 Xcode
+        run: sudo xcode-select -s "$(ls -d /Applications/Xcode*.app | sort -V | tail -1)"
+      - name: 安装 XcodeGen
+        run: brew install xcodegen
+      - name: 模块依赖检查
+        run: make check-deps
+      - name: 格式检查
+        run: make lint
+      - name: 单元测试
+        run: make test
+      - name: 编译 App
+        run: make build

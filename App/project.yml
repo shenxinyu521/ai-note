@@ -1,0 +1,61 @@
+# XcodeGen 工程描述。.xcodeproj 由它生成，不提交到仓库：运行 `make project` 重新生成。
+# 产品名和 Bundle ID 还没定，定了以后只改这里的 PRODUCT_NAME / PRODUCT_BUNDLE_IDENTIFIER。
+name: NotesApp
+options:
+  deploymentTarget:
+    macOS: "26.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    SWIFT_STRICT_CONCURRENCY: complete
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    # 内部阶段用本地签名；接入 iCloud（M3）前换成开发者账号签名
+    CODE_SIGN_IDENTITY: "-"
+    CODE_SIGN_STYLE: Manual
+packages:
+  NoteKit:
+    path: ../Packages/NoteKit
+targets:
+  NotesApp:
+    type: application
+    platform: macOS
+    sources:
+      - NotesApp
+    dependencies:
+      - package: NoteKit
+        product: NoteCore
+      - package: NoteKit
+        product: NoteStore
+      - package: NoteKit
+        product: NoteSearch
+      - package: NoteKit
+        product: NoteSync
+      - package: NoteKit
+        product: NoteAI
+      - package: NoteKit
+        product: NoteIO
+      - package: NoteKit
+        product: NoteDesign
+      - package: NoteKit
+        product: NoteEditor
+      - package: NoteKit
+        product: NoteInk
+      - package: NoteKit
+        product: NoteCanvas
+    entitlements:
+      path: NotesApp/NotesApp.entitlements
+      properties:
+        com.apple.security.app-sandbox: true
+        com.apple.security.files.user-selected.read-write: true
+    settings:
+      base:
+        PRODUCT_NAME: NotesApp
+        PRODUCT_BUNDLE_IDENTIFIER: dev.placeholder.notes
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CFBundleDisplayName: 笔记
+        INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.productivity
+        INFOPLIST_KEY_NSHumanReadableCopyright: ""
+        ENABLE_HARDENED_RUNTIME: YES
+        ENABLE_USER_SCRIPT_SANDBOXING: YES

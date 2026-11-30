@@ -1,0 +1,13 @@
+# 代码负责人。把 <...> 换成真实的 GitHub 用户名后，去掉行首的 "# " 才会生效。
+# 规则：后面的行优先级更高。
+#
+# *                                   <G老师>
+# /Packages/NoteKit/Sources/NoteCore/ <Claude负责人> <G老师>
+# /Packages/NoteKit/Sources/NoteCoreTesting/ <Claude负责人> <G老师>
+# /Tools/check_module_deps.py         <Claude负责人>
+# /docs/                              <Claude负责人>
+# /App/                               <A老师> <G老师>
+# /Packages/NoteKit/Sources/NoteEditor/ <A老师> <G老师>
+# /Packages/NoteKit/Sources/NoteInk/    <A老师> <G老师>
+# /Packages/NoteKit/Sources/NoteCanvas/ <A老师> <G老师>
+# /Packages/NoteKit/Sources/NoteDesign/ <A老师> <G老师>
