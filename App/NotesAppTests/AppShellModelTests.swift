@@ -40,6 +40,7 @@ private actor ControlledRepository: NoteRepository {
     private var blockStreamGates: [NoteID: AsyncGate] = [:]
     private var backlinkGates: [NoteID: AsyncGate] = [:]
     private var updateGate: AsyncGate?
+    private var nextUpdateError: Error?
 
     init(base: InMemoryRepository) {
         self.base = base
@@ -55,6 +56,10 @@ private actor ControlledRepository: NoteRepository {
 
     func gateNextUpdate(_ gate: AsyncGate?) {
         updateGate = gate
+    }
+
+    func failNextUpdate(with error: Error) {
+        nextUpdateError = error
     }
 
     func notebooks() async throws -> [Notebook] { try await base.notebooks() }
@@ -76,6 +81,10 @@ private actor ControlledRepository: NoteRepository {
         if let gate = updateGate {
             updateGate = nil
             await gate.enterAndWait()
+        }
+        if let error = nextUpdateError {
+            nextUpdateError = nil
+            throw error
         }
         try await base.update(note)
     }
@@ -139,6 +148,7 @@ private actor ControlledSearchService: SearchService {
 }
 
 private struct DummySearchError: Error {}
+private struct DummyUpdateError: Error {}
 
 // MARK: - 回归测试
 
@@ -378,5 +388,70 @@ struct AppShellModelTests {
             return NoteLinkURL.noteID(from: url)
         }
         #expect(linkedIDs == [idA, idB])
+    }
+
+    @Test("6. 重复排队的旧标题保存任务不会把最终稿回写成第一稿")
+    func repeatedQueuedTitleSavesNeverRevertFinalDraft() async throws {
+        let (repo, controlled, _, model, noteA, noteB, _) = try await makeFixture()
+
+        let updateGate = AsyncGate()
+        await controlled.gateNextUpdate(updateGate)
+
+        let pinTask = Task { await model.togglePin(noteA.id) }
+        await updateGate.waitUntilEntered()
+
+        // 阻塞置顶期间输入第一稿并多次切离切回，再输入最终稿
+        model.editTitle(of: noteA.id, to: "第一稿")
+        model.selectedNoteID = noteB.id
+        model.selectedNoteID = noteA.id
+        model.selectedNoteID = noteB.id
+        model.selectedNoteID = noteA.id
+        model.editTitle(of: noteA.id, to: "最终稿")
+
+        // 放行置顶，等待防抖与整条队列彻底排空后回读仓库
+        await updateGate.open()
+        await pinTask.value
+        await model.waitForPendingMutations(of: noteA.id)
+
+        let saved = try await repo.note(noteA.id)
+        #expect(saved?.title == "最终稿")
+        #expect(saved?.isPinned == true)
+        #expect(model.pendingTitleDrafts[noteA.id] == nil)
+    }
+
+    @Test("7. 标题保存失败时中止移入废纸篓并保留草稿；外部移入后恢复仍保留并落库草稿")
+    func failedTitleSaveBeforeMoveToTrashAbortsAndPreservesDraft() async throws {
+        let (repo, controlled, _, model, noteA, noteB, _) = try await makeFixture()
+
+        // 场景 A：一次性 update 失败时，移入废纸篓应中止且保留已确认草稿
+        model.editTitle(of: noteA.id, to: "已确认的新标题")
+        await controlled.failNextUpdate(with: DummyUpdateError())
+        await model.moveToTrash(noteA.id)
+
+        #expect(model.errorMessage != nil)
+        #expect(try await repo.note(noteA.id)?.isTrashed == false)
+        #expect(model.pendingTitleDrafts[noteA.id] == "已确认的新标题")
+        #expect(model.displayTitle(for: noteA) == "已确认的新标题")
+
+        // 切走重试保存成功后，新标题正常落库
+        model.selectedNoteID = noteB.id
+        await model.waitForPendingMutations(of: noteA.id)
+        #expect(try await repo.note(noteA.id)?.title == "已确认的新标题")
+
+        // 场景 B：若笔记在存在未落库草稿时被移入废纸篓，切走不清空草稿，恢复后自动落库
+        model.selectedNoteID = noteA.id
+        model.editTitle(of: noteA.id, to: "恢复后仍保留的新标题")
+        try await repo.moveToTrash(noteA.id)
+        model.selectedNoteID = noteB.id
+        await model.waitForPendingMutations(of: noteA.id)
+        #expect(model.pendingTitleDrafts[noteA.id] == "恢复后仍保留的新标题")
+
+        await model.restore(noteA.id)
+        await model.waitForPendingMutations(of: noteA.id)
+        let restored = try #require(await repo.note(noteA.id))
+        #expect(restored.isTrashed == false)
+        #expect(restored.title == "恢复后仍保留的新标题")
+        #expect(model.displayTitle(for: restored) == "恢复后仍保留的新标题")
+        #expect(model.pendingTitleDrafts[noteA.id] == nil)
     }
 }

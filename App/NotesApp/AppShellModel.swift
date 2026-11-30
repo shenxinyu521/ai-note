@@ -78,7 +78,8 @@ final class AppShellModel {
     var newNotebookParentID: NotebookID?
     var errorMessage: String?
 
-    @ObservationIgnored private var titleDebounceTasks: [NoteID: Task<Void, Never>] = [:]
+    @ObservationIgnored private var titleDebounceTasks: [NoteID: (id: UUID, task: Task<Void, Never>)] = [:]
+    @ObservationIgnored private var titleDraftRevisions: [NoteID: UInt64] = [:]
     @ObservationIgnored private var noteMutationTails: [NoteID: (id: UUID, task: Task<Void, Never>)] = [:]
     @ObservationIgnored private var listQueryGeneration: UInt64 = 0
     @ObservationIgnored private var backlinksGeneration: UInt64 = 0
@@ -363,14 +364,19 @@ final class AppShellModel {
     /// 记录已确认的标题草稿并启动归属模型的防抖保存；切换笔记不会取消该保存。
     func editTitle(of noteID: NoteID, to newTitle: String) {
         guard !trashedNotes.contains(where: { $0.id == noteID }) else { return }
-        pendingTitleDrafts[noteID] = newTitle
-        titleDebounceTasks[noteID]?.cancel()
-        titleDebounceTasks[noteID] = Task { [weak self] in
+        recordTitleDraft(newTitle, for: noteID)
+        cancelTitleDebounce(for: noteID)
+        let token = UUID()
+        let task = Task { [weak self] in
             guard let self else { return }
             try? await Task.sleep(for: self.titleDebounceDuration)
             guard !Task.isCancelled else { return }
+            if self.titleDebounceTasks[noteID]?.id == token {
+                self.titleDebounceTasks[noteID] = nil
+            }
             await self.scheduleCommitPendingTitle(for: noteID)?.value
         }
+        titleDebounceTasks[noteID] = (token, task)
     }
 
     /// 立即提交已确认的标题（例如按下回车或失焦结束编辑时）。
@@ -381,35 +387,18 @@ final class AppShellModel {
         {
             return
         }
-        pendingTitleDrafts[noteID] = newTitle
+        recordTitleDraft(newTitle, for: noteID)
         await scheduleCommitPendingTitle(for: noteID)?.value
     }
 
     /// 立即将指定笔记的待写标题草稿排入该笔记的串行写入队列。
     @discardableResult
     func scheduleCommitPendingTitle(for noteID: NoteID) -> Task<Void, Never>? {
-        titleDebounceTasks.removeValue(forKey: noteID)?.cancel()
-        guard let snapshotDraft = pendingTitleDrafts[noteID] else { return nil }
-        return enqueueNoteMutationTask(
-            for: noteID,
-            label: "更新标题",
-            transform: { [weak self] latest in
-                let targetTitle = self?.pendingTitleDrafts[noteID] ?? snapshotDraft
-                guard latest.title != targetTitle else {
-                    if self?.pendingTitleDrafts[noteID] == targetTitle {
-                        self?.pendingTitleDrafts[noteID] = nil
-                    }
-                    return false
-                }
-                latest.title = targetTitle
-                return true
-            },
-            onSaved: { [weak self] saved in
-                if self?.pendingTitleDrafts[noteID] == saved.title {
-                    self?.pendingTitleDrafts[noteID] = nil
-                }
-            }
-        )
+        cancelTitleDebounce(for: noteID)
+        guard pendingTitleDrafts[noteID] != nil, titleDraftRevisions[noteID] != nil else { return nil }
+        return enqueueNoteActionTask(for: noteID, label: "更新标题") { [self] in
+            try await persistPendingTitleIfNeeded(for: noteID)
+        }
     }
 
     func flushAllPendingTitles() {
@@ -419,12 +408,16 @@ final class AppShellModel {
     }
 
     func waitForPendingMutations(of noteID: NoteID) async {
-        if let debounce = titleDebounceTasks[noteID] {
-            await debounce.value
-        }
-        while let tail = noteMutationTails[noteID]?.task {
-            await tail.value
-            if noteMutationTails[noteID]?.task == tail { break }
+        while true {
+            if let debounce = titleDebounceTasks[noteID]?.task {
+                await debounce.value
+                continue
+            }
+            if let tail = noteMutationTails[noteID]?.task {
+                await tail.value
+                continue
+            }
+            break
         }
     }
 
@@ -436,21 +429,25 @@ final class AppShellModel {
     }
 
     func moveToTrash(_ noteID: NoteID) async {
-        scheduleCommitPendingTitle(for: noteID)
-        await enqueueNoteActionTask(for: noteID, label: "移至废纸篓") { [dependencies] in
+        cancelTitleDebounce(for: noteID)
+        await enqueueNoteActionTask(for: noteID, label: "移至废纸篓") { [self] in
+            // 若有待写标题草稿，先保存标题；保存失败则中止移入废纸篓并保留草稿
+            try await persistPendingTitleIfNeeded(for: noteID)
             try await dependencies.repository.moveToTrash(noteID)
         }.value
     }
 
     func restore(_ noteID: NoteID) async {
-        await enqueueNoteActionTask(for: noteID, label: "恢复笔记") { [dependencies] in
+        await enqueueNoteActionTask(for: noteID, label: "恢复笔记") { [self] in
             try await dependencies.repository.restore(noteID)
+            try await persistPendingTitleIfNeeded(for: noteID)
         }.value
     }
 
     func deletePermanently(_ noteID: NoteID) async {
-        titleDebounceTasks.removeValue(forKey: noteID)?.cancel()
+        cancelTitleDebounce(for: noteID)
         pendingTitleDrafts[noteID] = nil
+        titleDraftRevisions[noteID] = nil
         await enqueueNoteActionTask(for: noteID, label: "永久删除") { [dependencies] in
             try await dependencies.repository.deletePermanently(noteID)
         }.value
@@ -484,23 +481,59 @@ final class AppShellModel {
 
     // MARK: 内部串行写入队列
 
+    private func recordTitleDraft(_ title: String, for noteID: NoteID) {
+        titleDraftRevisions[noteID, default: 0] &+= 1
+        pendingTitleDrafts[noteID] = title
+    }
+
+    private func cancelTitleDebounce(for noteID: NoteID) {
+        titleDebounceTasks.removeValue(forKey: noteID)?.task.cancel()
+    }
+
+    /// 合并保存当前仍未落库的最新标题草稿；若已被更早任务保存并清空则直接跳过，绝不回写旧快照。
+    /// 若笔记已移入废纸篓则保留草稿（恢复后自动重试），仅当笔记已永久删除时才清理。
+    private func persistPendingTitleIfNeeded(for noteID: NoteID) async throws {
+        guard let targetTitle = pendingTitleDrafts[noteID],
+            let targetRevision = titleDraftRevisions[noteID]
+        else {
+            return
+        }
+        guard var latest = try await dependencies.repository.note(noteID) else {
+            if titleDraftRevisions[noteID] == targetRevision {
+                pendingTitleDrafts[noteID] = nil
+                titleDraftRevisions[noteID] = nil
+            }
+            return
+        }
+        guard !latest.isTrashed else { return }
+        if latest.title == targetTitle {
+            if titleDraftRevisions[noteID] == targetRevision {
+                pendingTitleDrafts[noteID] = nil
+            }
+            return
+        }
+        latest.title = targetTitle
+        try await dependencies.repository.update(latest)
+        if titleDraftRevisions[noteID] == targetRevision {
+            pendingTitleDrafts[noteID] = nil
+        }
+    }
+
     @discardableResult
     private func enqueueNoteMutationTask(
         for noteID: NoteID,
         label: String,
-        transform: @escaping @MainActor (inout Note) -> Bool,
-        onSaved: (@MainActor (Note) -> Void)? = nil
+        transform: @escaping @MainActor (inout Note) -> Bool
     ) -> Task<Void, Never> {
         enqueueNoteActionTask(for: noteID, label: label) { [self] in
-            guard var latest = try await dependencies.repository.note(noteID),
-                !latest.isTrashed
-            else {
+            guard var latest = try await dependencies.repository.note(noteID) else {
                 pendingTitleDrafts[noteID] = nil
+                titleDraftRevisions[noteID] = nil
                 return
             }
+            guard !latest.isTrashed else { return }
             guard transform(&latest) else { return }
             try await dependencies.repository.update(latest)
-            onSaved?(latest)
         }
     }
 
