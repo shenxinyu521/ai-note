@@ -11,12 +11,12 @@ bootstrap: ## 安装工具并生成 Xcode 工程
 project: ## 根据 App/project.yml 生成 App/NotesApp.xcodeproj
 	cd App && xcodegen generate
 
-build: project ## 编译 App
+build: project ## 编译 App（自有代码警告视为错误，依赖库不受影响）
 	xcodebuild -project App/NotesApp.xcodeproj -scheme NotesApp -configuration Debug \
-		-derivedDataPath $(DERIVED) build SWIFT_TREAT_WARNINGS_AS_ERRORS=YES
+		-derivedDataPath $(DERIVED) build
 
-test: ## 运行 NoteKit 全部测试（警告视为错误）
-	cd $(PACKAGE) && swift test -Xswiftc -warnings-as-errors
+test: ## 运行 NoteKit 全部测试（警告视为错误，由 Package.swift 按 target 设置）
+	cd $(PACKAGE) && swift test
 
 lint: ## 检查代码格式
 	swift format lint --strict --recursive --parallel App/NotesApp $(PACKAGE)/Sources $(PACKAGE)/Tests $(PACKAGE)/Package.swift
