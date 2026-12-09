@@ -4,13 +4,12 @@ Mac 原生全功能笔记：文字、手写、白板在同一个库里，可以�
 
 ## 文档
 
-| 文档 | 内容 | 主要读者 |
-|---|---|---|
-| [01-产品规划](docs/01-产品规划.md) | 定位、原则、完整功能清单与优先级、不做什么 | 全员 |
-| [02-技术架构](docs/02-技术架构.md) | 关键技术决策、模块划分、数据模型、接口契约 | G 老师、A 老师 |
-| [03-分工与里程碑](docs/03-分工与里程碑.md) | 角色分工、协作流程、里程碑、M0 任务卡 | 全员 |
-| [AGENTS.md](AGENTS.md) | 所有 Agent 的共同工作规则（Git、审阅、契约、汇报） | 全部 Agent |
-| [给 G 老师](docs/协作/给G老师.md)、[给 A 老师](docs/协作/给A老师.md) | 开工提示词，作为 Agent 新会话的第一条消息 | 项目负责人 |
+| 文档 | 内容 |
+|---|---|
+| [01-产品规划](docs/01-产品规划.md) | 定位、原则、完整功能清单与优先级、不做什么 |
+| [02-技术架构](docs/02-技术架构.md) | 关键技术决策、模块划分、数据模型、接口契约 |
+| [03-分工与里程碑](docs/03-分工与里程碑.md) | 角色、开发流程、里程碑、M0 任务卡与进度 |
+| [AGENTS.md](AGENTS.md) | 开发规则（Git、自审、契约、汇报） |
 
 ## 快速开始
 
@@ -37,13 +36,9 @@ Tools/                    模块依赖检查等工具
 docs/                     规划与架构文档
 ```
 
-**前端开工**：直接用 `InMemoryRepository.withSampleData()` 和 `InMemorySearchService`，不用等后端。
-**后端开工**：实现 `NoteRepository`，然后打开 `Tests/NoteStoreTests` 里的契约测试（去掉 `.disabled`），18 项全部通过即符合契约。
+**界面开发**：可以直接用 `InMemoryRepository.withSampleData()` 和 `InMemorySearchService`，不依赖真实存储。
+**存储实现**：任何 `NoteRepository` 实现都要通过 `NoteCoreTesting` 里的 `RepositoryContract` 全部契约检查。
 
-## 分工
+## 开发方式
 
-三位都是 AI Agent，各自在独立的 git worktree 里工作，规则见 [AGENTS.md](AGENTS.md)：
-
-- **Claude**（总设计 / 统筹）：`AI·Note`，负责架构、`NoteCore` 接口契约、任务拆分、合并和验收
-- **G 老师**（后端 + 代码审阅）：`AI·Note-G`，负责存储、搜索、同步、AI、导入导出，并审阅所有 PR
-- **A 老师**（前端）：`AI·Note-A`，负责 App 界面、编辑器、手写、白板、设计系统
+由 Claude 独自开发全部代码，项目负责人定方向、拍板并批准合并，规则见 [AGENTS.md](AGENTS.md)。2026-12-09 之前是三个 AI Agent 分工协作（Claude 统筹、G 老师后端与审阅、A 老师前端），旧任务编号保留用于追溯。
