@@ -52,6 +52,8 @@ targets:
     settings:
       base:
         PRODUCT_NAME: NotesApp
+        # 只对 App 自己的代码生效；NoteKit 的严格检查在 Package.swift 里设置，依赖库不受影响
+        SWIFT_TREAT_WARNINGS_AS_ERRORS: YES
         PRODUCT_BUNDLE_IDENTIFIER: dev.placeholder.notes
         GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_KEY_CFBundleDisplayName: 笔记

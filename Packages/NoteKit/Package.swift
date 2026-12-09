@@ -49,3 +49,10 @@ let package = Package(
         .testTarget(name: "NoteStoreTests", dependencies: ["NoteStore", "NoteCoreTesting"]),
     ]
 )
+
+// 本包自有的 target 一律把警告当错误（含测试 target）。
+// 只作用于本包，不会传给 GRDB 等远程依赖：Xcode 会给远程依赖加 -suppress-warnings，
+// 和全局的 -warnings-as-errors 冲突（见 PR 说明）。新增 target 自动生效。
+for target in package.targets {
+    target.swiftSettings = (target.swiftSettings ?? []) + [.treatAllWarnings(as: .error)]
+}
