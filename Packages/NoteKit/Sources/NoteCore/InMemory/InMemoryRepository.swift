@@ -81,6 +81,7 @@ public actor InMemoryRepository: NoteRepository {
         if let wrong = blocks.first(where: { $0.noteID != note.id }) {
             throw NoteCoreError.blockNoteMismatch(block: wrong.id, expected: note.id)
         }
+        try checkParents(of: blocks, in: note.id)
         let t = now()
         var note = note
         note.tags = Self.normalizedTags(note.tags)
@@ -114,6 +115,7 @@ public actor InMemoryRepository: NoteRepository {
                 throw NoteCoreError.blockNoteMismatch(block: block.id, expected: noteID)
             }
         }
+        try checkParents(of: changes.upserts, in: noteID)
         guard !changes.isEmpty else { return }
 
         let t = now()
@@ -205,6 +207,15 @@ public actor InMemoryRepository: NoteRepository {
     }
 
     // MARK: 内部工具
+
+    /// 父块已存在但属于其它笔记时拒绝；父块还不存在时允许。
+    private func checkParents(of blocks: [Block], in note: NoteID) throws {
+        for block in blocks {
+            if let parentID = block.parentID, let parent = blocksByID[parentID], parent.noteID != note {
+                throw NoteCoreError.invalid("块 \(block.id) 的父块 \(parentID) 属于其它笔记")
+            }
+        }
+    }
 
     private func liveBlocks(of note: NoteID) -> [Block] {
         blocksByID.values

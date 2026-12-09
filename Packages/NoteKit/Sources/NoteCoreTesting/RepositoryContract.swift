@@ -34,6 +34,7 @@ public enum RepositoryContract {
         Check(name: "apply：删除块时连同子块一起删除", run: applyDeletesDescendants),
         Check(name: "apply：笔记不存在时抛出 notFound", run: applyUnknownNote),
         Check(name: "apply：更新笔记的 updatedAt", run: applyTouchesNote),
+        Check(name: "父块属于其它笔记时拒绝，父块未到时允许", run: rejectsForeignParent),
         Check(name: "废纸篓：移入、查询、恢复", run: trashAndRestore),
         Check(name: "永久删除后读不到笔记和块", run: deletePermanently),
         Check(name: "按笔记本查询（含子笔记本）", run: queryByNotebook),
@@ -43,6 +44,7 @@ public enum RepositoryContract {
         Check(name: "反向链接排除自链接、废纸篓和已删除的块", run: backlinks),
         Check(name: "observeNotes 先推送当前结果，变化后再推送", run: observeNotes),
         Check(name: "observeBlocks 跟随编辑，永久删除后推送空数组", run: observeBlocks),
+        Check(name: "observeBlocks：永久删除没有块的笔记也会推送", run: observeBlocksOfEmptyNote),
     ]
 
     // MARK: - 检查项
@@ -155,6 +157,30 @@ public enum RepositoryContract {
         try await repo.apply(BlockChangeSet(upserts: [edited]), to: note.id)
         let after = try await repo.note(note.id)!.updatedAt
         try expect(after > before, "apply 后笔记的 updatedAt 应更新")
+    }
+
+    static func rejectsForeignParent(_ repo: any NoteRepository) async throws {
+        let (a, aBlocks) = try await makeNote(repo, blockTexts: ["甲的块"])
+        let (b, bBlocks) = try await makeNote(repo, blockTexts: ["乙的块"])
+        let stray = Block(noteID: b.id, parentID: aBlocks[0].id, sortKey: "z", content: .bulletItem("挂错了"))
+        try await expectThrows("apply：父块属于其它笔记时应抛错") {
+            try await repo.apply(BlockChangeSet(upserts: [stray]), to: b.id)
+        }
+        try expect(try await repo.blocks(of: b.id).map(\.id) == [bBlocks[0].id], "抛错后乙不应多出块")
+
+        let c = Note(notebookID: a.notebookID, title: "丙")
+        let strayInCreate = Block(noteID: c.id, parentID: aBlocks[0].id, sortKey: "V", content: .bulletItem("挂错了"))
+        try await expectThrows("create：父块属于其它笔记时应抛错") {
+            try await repo.create(c, blocks: [strayInCreate])
+        }
+        try expect(try await repo.note(c.id) == nil, "抛错后不应写入笔记")
+
+        // 父块还没到（同步乱序）是允许的；父块在同一批里也允许
+        let orphan = Block(noteID: b.id, parentID: UUID(), sortKey: "y", content: .bulletItem("父块未到"))
+        let parent = Block(noteID: b.id, sortKey: "x", content: .bulletItem("新父块"))
+        let child = Block(noteID: b.id, parentID: parent.id, sortKey: "V", content: .bulletItem("新子块"))
+        try await repo.apply(BlockChangeSet(upserts: [orphan, child, parent]), to: b.id)
+        try expect(try await repo.blocks(of: b.id).count == 4, "父块未到或在同一批里时应写入成功")
     }
 
     static func trashAndRestore(_ repo: any NoteRepository) async throws {
@@ -276,6 +302,14 @@ public enum RepositoryContract {
         try await firstValue(of: stream, "编辑后应推送新内容") { $0.first?.content == .paragraph("b") }
         try await repo.deletePermanently(note.id)
         try await firstValue(of: stream, "永久删除后应推送空数组") { $0.isEmpty }
+    }
+
+    static func observeBlocksOfEmptyNote(_ repo: any NoteRepository) async throws {
+        let (note, _) = try await makeNote(repo)
+        let stream = repo.observeBlocks(of: note.id)
+        try await firstValue(of: stream, "初始推送应为空数组") { $0.isEmpty }
+        try await repo.deletePermanently(note.id)
+        try await firstValue(of: stream, "永久删除没有块的笔记后，也应再推送一次空数组") { $0.isEmpty }
     }
 
     // MARK: - 工具

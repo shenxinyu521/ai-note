@@ -106,6 +106,14 @@ public struct GRDBNoteRepository: NoteRepository {
         throws
     {
         guard block.noteID == note else { throw NoteCoreError.blockNoteMismatch(block: block.id, expected: note) }
+        // 父块已存在但属于其它笔记时拒绝；父块还没到（同步乱序、同一批里靠后）时允许。
+        if let parentID = block.parentID,
+            let parentNote = try NoteID.fetchOne(
+                db, sql: "SELECT noteID FROM blocks WHERE id = ?", arguments: [parentID]),
+            parentNote != note
+        {
+            throw NoteCoreError.invalid("块 \(block.id) 的父块 \(parentID) 属于其它笔记")
+        }
         let content = try JSONEncoder().encode(block.content)
         var sql: SQL = """
             INSERT INTO blocks (id, noteID, parentID, sortKey, content, updatedAt, version)

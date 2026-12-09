@@ -111,17 +111,31 @@ extension GRDBNoteRepository {
     }
 
     public func observeNotes(_ query: NoteQuery) -> AsyncStream<[Note]> {
-        observe { db in try Self.notes(db, query) }
+        observe(map: { $0 }) { db in try Self.notes(db, query) }
     }
 
+    /// 同时观察笔记是否还存在：永久删除一篇没有块的笔记时，块的结果不变（都是空数组），
+    /// 只看 blocks 表会漏掉这次推送。去重以（是否存在，块）为单位，所以这次仍会推送。
     public func observeBlocks(of note: NoteID) -> AsyncStream<[Block]> {
-        observe { db in try Self.liveBlocks(db, note) }
+        observe(map: \.blocks) { db in
+            let exists = try Bool.fetchOne(
+                db, sql: "SELECT EXISTS(SELECT 1 FROM notes WHERE id = ?)", arguments: [note])
+            return BlocksSnapshot(noteExists: exists ?? false, blocks: try Self.liveBlocks(db, note))
+        }
     }
 
-    private func observe<Value: Sendable>(_ fetch: @escaping @Sendable (Database) throws -> Value) -> AsyncStream<Value>
-    {
+    private struct BlocksSnapshot: Equatable, Sendable {
+        var noteExists: Bool
+        var blocks: [Block]
+    }
+
+    /// 结果相同时不重复推送：notes 表的任何改动都会让所有订阅重新查询，去重避免界面无谓刷新。
+    private func observe<Snapshot: Equatable & Sendable, Value: Sendable>(
+        map: @escaping @Sendable (Snapshot) -> Value,
+        _ fetch: @escaping @Sendable (Database) throws -> Snapshot
+    ) -> AsyncStream<Value> {
         AsyncStream(bufferingPolicy: .bufferingNewest(1)) { continuation in
-            let observation = ValueObservation.tracking(fetch)
+            let observation = ValueObservation.tracking(fetch).removeDuplicates().map(map)
             let token = observation.start(
                 in: writer, scheduling: .task,
                 onError: { error in
