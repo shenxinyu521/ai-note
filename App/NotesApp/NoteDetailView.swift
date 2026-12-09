@@ -176,9 +176,13 @@ private struct NoteEditorPane: View {
                 Text("空白文档（完整 TextKit 2 编辑器将在 A-02 / M1 接入）")
                     .foregroundStyle(.tertiary)
             } else {
+                // 先取快照再编号：切换笔记时 SwiftUI 可能用旧行重新求值，
+                // 行内不能再按下标读取会随时变空的 model.selectedBlocks。
+                let blocks = model.selectedBlocks
+                let numbers = BlockNumbering.listNumbers(for: blocks)
                 VStack(alignment: .leading, spacing: 10) {
-                    ForEach(Array(model.selectedBlocks.enumerated()), id: \.element.id) { index, block in
-                        blockView(block, number: numberedIndex(at: index), editable: !note.isTrashed)
+                    ForEach(Array(zip(blocks, numbers)), id: \.0.id) { block, number in
+                        blockView(block, number: number, editable: !note.isTrashed)
                     }
                 }
             }
@@ -197,16 +201,6 @@ private struct NoteEditorPane: View {
             )
             .frame(minHeight: 260)
         }
-    }
-
-    private func numberedIndex(at index: Int) -> Int {
-        var count = 0
-        var cursor = index
-        while cursor >= 0, case .numberedItem = model.selectedBlocks[cursor].content {
-            count += 1
-            cursor -= 1
-        }
-        return max(count, 1)
     }
 
     @ViewBuilder
@@ -320,5 +314,24 @@ private struct NoteEditorPane: View {
                 .buttonStyle(.plain)
             }
         }
+    }
+}
+
+enum BlockNumbering {
+    /// 每个块在连续有序列表里的序号（从 1 开始）；被其它块隔开后重新从 1 数；非有序列表块为 1。
+    static func listNumbers(for blocks: [Block]) -> [Int] {
+        var numbers: [Int] = []
+        numbers.reserveCapacity(blocks.count)
+        var run = 0
+        for block in blocks {
+            if case .numberedItem = block.content {
+                run += 1
+                numbers.append(run)
+            } else {
+                run = 0
+                numbers.append(1)
+            }
+        }
+        return numbers
     }
 }

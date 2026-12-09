@@ -22,5 +22,5 @@ jobs:
         run: make lint
       - name: 单元测试
         run: make test
-      - name: 编译 App
-        run: make build
+      - name: App 测试（含编译）
+        run: make test-app
