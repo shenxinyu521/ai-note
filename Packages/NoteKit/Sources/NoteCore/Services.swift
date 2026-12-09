@@ -37,6 +37,7 @@ public protocol NoteRepository: Sendable {
     /// - 块的 version 设为 1，笔记和块的 updatedAt 设为当前时间；笔记的 createdAt 保留传入值。
     /// - 有块的 noteID 不等于 note.id 时抛出 `NoteCoreError.blockNoteMismatch`，什么都不写入。
     /// - id 已存在时抛出 `NoteCoreError.invalid`。
+    /// - 父块规则同 `apply`。
     func create(_ note: Note, blocks: [Block]) async throws
 
     /// 修改笔记的元数据（标题、标签、置顶、所属笔记本等），不涉及块。
@@ -49,6 +50,8 @@ public protocol NoteRepository: Sendable {
     /// - 删除是软删除，子块一并删除；不存在的 id 被忽略。
     /// - 笔记的 updatedAt 同时更新。
     /// - 笔记不存在时抛出 `notFound`；有块的 noteID 不匹配时抛出 `blockNoteMismatch`。
+    /// - 块的 parentID 指向一个已存在、但属于其它笔记的块时，抛出 `NoteCoreError.invalid`。
+    ///   父块还不存在是允许的（同步时子块可能比父块先到）。
     func apply(_ changes: BlockChangeSet, to note: NoteID) async throws
 
     /// 移到废纸篓（设置 deletedAt）。
@@ -62,11 +65,13 @@ public protocol NoteRepository: Sendable {
 
     // MARK: 订阅
 
-    /// 订阅查询结果：先立即推送一次当前结果，之后每次数据变化都推送新结果。
+    /// 订阅查询结果：先立即推送一次当前结果，之后每次数据变化都推送新结果；结果没有变化时可以不推送。
     /// 调用方取消迭代（或丢弃 stream）后停止推送。
     func observeNotes(_ query: NoteQuery) -> AsyncStream<[Note]>
 
-    /// 订阅一篇笔记的块，行为同 `observeNotes`。笔记被永久删除后推送空数组。
+    /// 订阅一篇笔记的块，行为同 `observeNotes`。笔记被永久删除后推送空数组，
+    /// 即使这篇笔记本来就没有块（订阅方据此知道笔记已不存在）。
+    /// 结果没有变化时可以不推送。
     func observeBlocks(of note: NoteID) -> AsyncStream<[Block]>
 }
 

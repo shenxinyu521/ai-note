@@ -25,6 +25,9 @@ let package = Package(
         .library(name: "NoteInk", targets: ["NoteInk"]),
         .library(name: "NoteCanvas", targets: ["NoteCanvas"]),
     ],
+    dependencies: [
+        .package(url: "https://github.com/groue/GRDB.swift.git", from: "7.12.0")
+    ],
     targets: [
         // MARK: 契约层
         .target(name: "NoteCore"),
@@ -32,7 +35,7 @@ let package = Package(
         .target(name: "NoteCoreTesting", dependencies: ["NoteCore"]),
 
         // MARK: 后端
-        .target(name: "NoteStore", dependencies: ["NoteCore"]),
+        .target(name: "NoteStore", dependencies: ["NoteCore", .product(name: "GRDB", package: "GRDB.swift")]),
         .target(name: "NoteSearch", dependencies: ["NoteCore", "NoteStore"]),
         .target(name: "NoteSync", dependencies: ["NoteCore", "NoteStore"]),
         .target(name: "NoteAI", dependencies: ["NoteCore", "NoteStore"]),
