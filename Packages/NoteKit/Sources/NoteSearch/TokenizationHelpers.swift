@@ -84,7 +84,9 @@ enum TextNormalizer {
             if isCJK(scalar) {
                 flushNonCJK(upTo: idx)
                 result.unicodeScalars.append(scalar)
-            } else if isWordScalar(scalar) {
+            } else if isWordScalar(scalar)
+                || (nonCJKStart != nil && scalar.properties.generalCategory == .nonspacingMark)
+            {
                 if nonCJKStart == nil { nonCJKStart = idx }
             } else {
                 flushNonCJK(upTo: idx)

@@ -167,7 +167,10 @@ public final class CJKNGramTokenizer: FTS5CustomTokenizer {
 
                 let wordStartIndex = index
                 let wordStartByte = byteOffset
-                while index < scalars.endIndex && TextNormalizer.isWordScalar(scalars[index]) {
+                while index < scalars.endIndex
+                    && (TextNormalizer.isWordScalar(scalars[index])
+                        || scalars[index].properties.generalCategory == .nonspacingMark)
+                {
                     byteOffset += scalars[index].utf8.count
                     index = scalars.index(after: index)
                 }

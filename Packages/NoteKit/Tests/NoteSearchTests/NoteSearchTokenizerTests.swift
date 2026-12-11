@@ -184,4 +184,24 @@ struct NoteSearchTokenizerTests {
         #expect(try await index.search("swift").map(\.noteID) == [id])
         #expect(try await index.search("textk*").map(\.noteID) == [id])
     }
+
+    @Test func cjkNGramNfdAndNfcDiacriticsNormalizeConsistently() async throws {
+        let index = try FTSSearchIndex.inMemory(strategy: .cjkNGram)
+        let id = UUID()
+        // NFD 拆分的 "cafe\u{0301}s" 应与 NFC "cafés" 和纯 ASCII "cafes" 折叠为同一词元
+        try await index.upsert(
+            IndexedDocument(noteID: id, title: "NFD 回归", body: "我们在 cafe\u{0301}s 讨论设计")
+        )
+        #expect(try await index.debugTokenize("cafe\u{0301}s", forQuery: false) == ["cafes"])
+        #expect(try await index.debugTokenize("cafés", forQuery: false) == ["cafes"])
+        #expect(try await index.search("cafes").map(\.noteID) == [id])
+        #expect(try await index.search("cafés").map(\.noteID) == [id])
+
+        // 顺带验证 NLTokenizer 在 NFC 变音符号上同样支持折叠
+        let nlIndex = try FTSSearchIndex.inMemory(strategy: .nlWord)
+        try await nlIndex.upsert(
+            IndexedDocument(noteID: id, title: "NFC 回归", body: "我们在 cafés 讨论设计")
+        )
+        #expect(try await nlIndex.search("cafes").map(\.noteID) == [id])
+    }
 }
