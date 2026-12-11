@@ -139,6 +139,11 @@ public struct NoteEditorView: NSViewRepresentable {
         )
     }
 
+    public static func dismantleNSView(_ nsView: NSScrollView, coordinator: Coordinator) {
+        coordinator.cancelPendingMetrics()
+        coordinator.textView?.flushPendingConfirmedChange()
+    }
+
     private func wireCallbacks(on textView: BlockTextView, coordinator: Coordinator) {
         textView.onConfirmedChange = { changedNoteID, changeSet, snapshot in
             coordinator.recordLocalSnapshot(snapshot)
@@ -217,6 +222,11 @@ public struct NoteEditorView: NSViewRepresentable {
                 )
                 self.onLoadMetrics?(finalMetrics)
             }
+        }
+
+        func cancelPendingMetrics() {
+            pendingMetricsTask?.cancel()
+            pendingMetricsTask = nil
         }
 
         func recordLocalSnapshot(_ blocks: [Block]) {

@@ -573,4 +573,23 @@ struct NoteEditorTests {
             #expect(rep.pixelsHigh > 0)
         }
     }
+
+    @Test("13. 标题降级为普通正文时，不把标题的基础粗体污染成行内 Mark.bold")
+    func headingDowngradeToParagraphDoesNotLeakBoldMark() {
+        let noteID = UUID()
+        let heading = Block(
+            noteID: noteID,
+            sortKey: SortKey.between(nil, nil),
+            content: .heading(level: 1, text: "纯文本标题")
+        )
+        let (_, _, textView) = makeHostedEditor()
+        textView.load(blocks: [heading], noteID: noteID)
+
+        textView.setSelectedRange(NSRange(location: 0, length: 0))
+        textView.setCurrentParagraphKind(.paragraph)
+
+        let (blocks, _) = textView.currentBlocksAndChangeSet()
+        #expect(blocks.count == 1)
+        #expect(blocks[0].content == .paragraph(RichText(runs: [TextRun("纯文本标题", marks: [])])))
+    }
 }

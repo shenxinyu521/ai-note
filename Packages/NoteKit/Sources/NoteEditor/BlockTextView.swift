@@ -874,7 +874,6 @@ public final class BlockTextView: NSTextView {
         let baseFont = palette.baseFont(for: kind)
 
         storage.addAttribute(.noteBlockID, value: blockID.uuidString, range: range)
-        storage.addAttribute(.noteBlockKind, value: kind.encodedValue, range: range)
         if let paragraphStyle = base[.paragraphStyle] {
             storage.addAttribute(.paragraphStyle, value: paragraphStyle, range: range)
         }
@@ -882,7 +881,7 @@ public final class BlockTextView: NSTextView {
             storage.addAttribute(.foregroundColor, value: fg, range: range)
         }
 
-        // 处理待办已勾选的视觉删除线，不破坏显式行内删除线
+        // 先基于旧 .noteBlockKind 识别真实行内粗体/斜体，再写入新 .noteBlockKind，避免把标题基础加粗误转成行内 Mark.bold
         storage.enumerateAttributes(in: range, options: []) { attrs, subRange, _ in
             let isInlineCode = (attrs[.noteInlineCode] as? Bool) == true
             if !isInlineCode {
@@ -919,6 +918,7 @@ public final class BlockTextView: NSTextView {
                 }
             }
         }
+        storage.addAttribute(.noteBlockKind, value: kind.encodedValue, range: range)
     }
 
     private func synchronizeTrailingEmptyBlockState() {

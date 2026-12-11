@@ -154,6 +154,9 @@ private struct NoteEditorPane: View {
                             lastLoadMetrics = metrics
                         }
                     )
+                    .onDisappear {
+                        editorController.flushPendingChanges()
+                    }
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -247,6 +250,7 @@ private struct NoteEditorPane: View {
     }
 
     private func insertSampleImage() async {
+        let targetNoteID = note.id
         let size = NSSize(width: 420, height: 200)
         let image = NSImage(size: size)
         image.lockFocus()
@@ -273,8 +277,14 @@ private struct NoteEditorPane: View {
                 fileName: "textkit2-sample-\(Int(Date.now.timeIntervalSince1970)).png",
                 mimeType: "image/png"
             )
+            // 异步导入返回前确认当前选中的仍是同一篇未移入废纸篓的笔记，防止串写
+            guard !Task.isCancelled,
+                model.selectedNoteID == targetNoteID,
+                model.selectedNote?.isTrashed != true
+            else { return }
             editorController.insertImageBlock(ref: ref, image: image, width: 420)
         } catch {
+            guard !Task.isCancelled, model.selectedNoteID == targetNoteID else { return }
             model.errorMessage = "插入图片失败：\(error.localizedDescription)"
         }
     }
