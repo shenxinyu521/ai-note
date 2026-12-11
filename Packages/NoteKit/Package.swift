@@ -50,6 +50,7 @@ let package = Package(
         // MARK: 测试
         .testTarget(name: "NoteCoreTests", dependencies: ["NoteCore", "NoteCoreTesting"]),
         .testTarget(name: "NoteStoreTests", dependencies: ["NoteStore", "NoteCoreTesting"]),
+        .testTarget(name: "NoteEditorTests", dependencies: ["NoteEditor", "NoteCore", "NoteDesign"]),
     ]
 )
 
