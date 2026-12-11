@@ -1,5 +1,6 @@
 import Foundation
 import NoteCore
+import NoteEditor
 import Observation
 import SwiftUI
 
@@ -467,6 +468,38 @@ final class AppShellModel {
                 !latestNote.isTrashed
             else { return }
             try await dependencies.repository.apply(BlockChangeSet(upserts: [updated]), to: currentID)
+        }
+    }
+
+    /// 将编辑器产生的增量块变更排入对应笔记的串行写入队列，保证切笔记或并发改标题时不丢内容。
+    func applyBlockChanges(_ changeSet: BlockChangeSet, to noteID: NoteID) {
+        guard !changeSet.isEmpty,
+            !trashedNotes.contains(where: { $0.id == noteID })
+        else { return }
+        enqueueNoteActionTask(for: noteID, label: "保存正文") { [self] in
+            guard let latestNote = try await dependencies.repository.note(noteID),
+                !latestNote.isTrashed
+            else { return }
+            try await dependencies.repository.apply(changeSet, to: noteID)
+        }
+    }
+
+    /// 新建一篇 5000 段落的中英混合长笔记并立即选中，供实机验证 TextKit 2 视口懒布局性能。
+    func createStressTestNote(paragraphCount: Int = 5000) async {
+        await perform("创建 5000 段压测笔记") {
+            let notebookID = try await resolveTargetNotebookID()
+            let note = Note(
+                notebookID: notebookID,
+                kind: .document,
+                title: "\(paragraphCount) 段长文档压测（TextKit 2）",
+                tags: ["性能压测"]
+            )
+            let blocks = NoteEditorModule.makeStressTestBlocks(noteID: note.id, count: paragraphCount)
+            try await dependencies.repository.create(note, blocks: blocks)
+            if activeDestination == .trash { selection = .all }
+            if !searchText.isEmpty { searchText = "" }
+            if let filter = kindFilter, filter != .document { kindFilter = nil }
+            selectedNoteID = note.id
         }
     }
 

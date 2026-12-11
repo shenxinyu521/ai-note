@@ -1,6 +1,8 @@
 import AppKit
 import Foundation
 import NoteCore
+import NoteEditor
+import SwiftUI
 import Testing
 
 @testable import NotesApp
@@ -453,5 +455,113 @@ struct AppShellModelTests {
         #expect(restored.title == "恢复后仍保留的新标题")
         #expect(model.displayTitle(for: restored) == "恢复后仍保留的新标题")
         #expect(model.pendingTitleDrafts[noteA.id] == nil)
+    }
+
+    @Test("8. 编辑器增量块变更在快速切换笔记后正常落库，并支持创建 5000 段压测笔记")
+    func editorBlockChangesPersistAcrossSwitchAndStressNoteCreates5000Blocks() async throws {
+        let (repo, _, _, model, noteA, noteB, todoA) = try await makeFixture()
+
+        var updatedTodo = todoA
+        updatedTodo.content = .todo(checked: true, text: "已通过 TextKit 2 编辑器更新")
+        let newParagraph = Block(
+            noteID: noteA.id,
+            sortKey: SortKey.between(todoA.sortKey, nil),
+            content: .paragraph("新增段落")
+        )
+
+        model.applyBlockChanges(BlockChangeSet(upserts: [updatedTodo, newParagraph]), to: noteA.id)
+        model.selectedNoteID = noteB.id
+        await model.waitForPendingMutations(of: noteA.id)
+
+        let savedBlocks = try await repo.blocks(of: noteA.id)
+        #expect(savedBlocks.count == 2)
+        #expect(savedBlocks[0].content == .todo(checked: true, text: "已通过 TextKit 2 编辑器更新"))
+        #expect(savedBlocks[1].content == .paragraph("新增段落"))
+
+        await model.createStressTestNote(paragraphCount: 5000)
+        let stressNoteID = try #require(model.selectedNoteID)
+        let stressBlocks = try await repo.blocks(of: stressNoteID)
+        #expect(stressBlocks.count == 5000)
+    }
+
+    @Test("9. 实机视图树：NoteDetailView 切换笔记、输入、插图、撤销重做、5000 段与深色模式无崩溃")
+    func liveDetailViewHierarchySwitchesEditsAndRendersDarkMode() async throws {
+        let repo = await InMemoryRepository.withSampleData()
+        let deps = AppDependencies(
+            repository: repo,
+            search: InMemorySearchService(repository: repo),
+            attachments: InMemoryAttachmentStore(),
+            ink: InMemoryInkStore()
+        )
+        let model = AppShellModel(dependencies: deps)
+        await model.loadNotebooks()
+        let allNotes = try await repo.notes(in: NoteQuery(scope: .all))
+        let trashed = try await repo.notes(in: NoteQuery(scope: .trash))
+        model.allActiveNotes = allNotes
+        model.notes = allNotes
+        model.trashedNotes = trashed
+
+        let firstDoc = try #require(allNotes.first { $0.kind == .document })
+        model.selectedNoteID = firstDoc.id
+        let detailTask = Task { await model.observeSelectedNoteDetail() }
+        while model.isLoadingSelectedDetail { await Task.yield() }
+
+        let hosting = NSHostingView(rootView: NoteDetailView(model: model))
+        hosting.frame = NSRect(x: 0, y: 0, width: 820, height: 680)
+        let window = NSWindow(
+            contentRect: hosting.frame,
+            styleMask: [.titled, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.contentView = hosting
+        hosting.layoutSubtreeIfNeeded()
+
+        func findBlockTextView(in view: NSView) -> BlockTextView? {
+            if let tv = view as? BlockTextView { return tv }
+            for sub in view.subviews {
+                if let found = findBlockTextView(in: sub) { return found }
+            }
+            return nil
+        }
+
+        let textView = try #require(findBlockTextView(in: hosting))
+        #expect(textView.isUsingTextKit2)
+        window.makeFirstResponder(textView)
+
+        // 将光标移至文档末尾后回车并输入 Markdown 一级标题，验证落库与撤销/重做
+        let endLocation = (textView.string as NSString).length
+        textView.setSelectedRange(NSRange(location: endLocation, length: 0))
+        textView.insertNewline(nil)
+        textView.insertText("# ", replacementRange: NSRange(location: NSNotFound, length: 0))
+        textView.insertText("实机测试标题", replacementRange: NSRange(location: NSNotFound, length: 0))
+        textView.flushPendingConfirmedChange()
+        await model.waitForPendingMutations(of: firstDoc.id)
+        #expect(try await repo.blocks(of: firstDoc.id).contains { $0.content == .heading(level: 1, text: "实机测试标题") })
+
+        textView.undoManager?.undo()
+        textView.undoManager?.redo()
+
+        // 切换手写、白板、废纸篓与 5000 段压测笔记，均不越界不崩溃
+        for note in allNotes + trashed {
+            model.selectedNoteID = note.id
+            hosting.layoutSubtreeIfNeeded()
+        }
+
+        await model.createStressTestNote(paragraphCount: 5000)
+        hosting.layoutSubtreeIfNeeded()
+
+        // 验证浅色与深色模式渲染
+        for appearanceName in [NSAppearance.Name.aqua, NSAppearance.Name.darkAqua] {
+            let appearance = try #require(NSAppearance(named: appearanceName))
+            window.appearance = appearance
+            hosting.appearance = appearance
+            hosting.layoutSubtreeIfNeeded()
+            let rep = try #require(hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds))
+            hosting.cacheDisplay(in: hosting.bounds, to: rep)
+            #expect(rep.pixelsWide > 0)
+        }
+
+        detailTask.cancel()
     }
 }

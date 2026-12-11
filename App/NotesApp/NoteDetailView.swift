@@ -1,4 +1,6 @@
+import AppKit
 import NoteCore
+import NoteEditor
 import SwiftUI
 
 enum NoteLinkURL {
@@ -70,25 +72,36 @@ private struct NoteEditorPane: View {
     @Bindable var model: AppShellModel
     let note: Note
 
+    @State private var editorController = NoteEditorController()
+    @State private var lastLoadMetrics: EditorLoadMetrics?
+
     var body: some View {
         VStack(spacing: 0) {
             if note.isTrashed {
                 trashBanner(for: note)
             }
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    headerSection(for: note)
-                    Divider()
-                    contentSection(for: note)
-                    if !model.selectedBacklinks.isEmpty {
+
+            if note.kind == .document {
+                documentLayout(for: note)
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        headerSection(for: note)
                         Divider()
-                        backlinksSection
+                        nonDocumentContent(for: note)
+                        if !model.selectedBacklinks.isEmpty {
+                            Divider()
+                            backlinksSection
+                        }
                     }
+                    .padding(24)
+                    .frame(maxWidth: 760, alignment: .leading)
+                    .frame(maxWidth: .infinity, alignment: .center)
                 }
-                .padding(24)
-                .frame(maxWidth: 760, alignment: .leading)
-                .frame(maxWidth: .infinity, alignment: .center)
             }
+        }
+        .onDisappear {
+            editorController.flushPendingChanges()
         }
         .environment(
             \.openURL,
@@ -100,6 +113,180 @@ private struct NoteEditorPane: View {
                 return .systemAction
             }
         )
+    }
+
+    /// 文字笔记布局：头部固定，主体直接承载自带 `NSScrollView` 的 TextKit 2 编辑器，
+    /// 绝不嵌套在外层 SwiftUI `ScrollView` 中，以保证 5000 段视口懒布局生效。
+    private func documentLayout(for note: Note) -> some View {
+        VStack(spacing: 0) {
+            VStack(alignment: .leading, spacing: 10) {
+                headerSection(for: note)
+                if !note.isTrashed {
+                    editorToolbar
+                }
+            }
+            .padding(.horizontal, 24)
+            .padding(.top, 20)
+            .padding(.bottom, 12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            Divider()
+
+            Group {
+                if model.isLoadingSelectedDetail {
+                    ProgressView()
+                        .controlSize(.small)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    NoteEditorView(
+                        noteID: note.id,
+                        blocks: model.selectedBlocks,
+                        isEditable: !note.isTrashed,
+                        attachmentStore: model.dependencies.attachments,
+                        controller: editorController,
+                        onConfirmedChange: { changedNoteID, changeSet, _ in
+                            model.applyBlockChanges(changeSet, to: changedNoteID)
+                        },
+                        onOpenNoteLink: { targetID in
+                            model.navigateToNote(targetID)
+                        },
+                        onLoadMetrics: { metrics in
+                            lastLoadMetrics = metrics
+                        }
+                    )
+                    .onDisappear {
+                        editorController.flushPendingChanges()
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            if !model.selectedBacklinks.isEmpty {
+                Divider()
+                ScrollView {
+                    backlinksSection
+                        .padding(.horizontal, 24)
+                        .padding(.vertical, 12)
+                }
+                .frame(maxHeight: 150)
+                .background(.bar)
+            }
+        }
+    }
+
+    private var editorToolbar: some View {
+        HStack(spacing: 6) {
+            Group {
+                Button("正文") { editorController.setCurrentParagraphKind(.paragraph) }
+                Button("H1") { editorController.setCurrentParagraphKind(.heading(level: 1)) }
+                Button("H2") { editorController.setCurrentParagraphKind(.heading(level: 2)) }
+                Button("H3") { editorController.setCurrentParagraphKind(.heading(level: 3)) }
+                Divider().frame(height: 16)
+                Button {
+                    editorController.setCurrentParagraphKind(.bulletItem)
+                } label: {
+                    Image(systemName: "list.bullet")
+                }
+                .help("无序列表（行首输入 - ）")
+                Button {
+                    editorController.setCurrentParagraphKind(.numberedItem)
+                } label: {
+                    Image(systemName: "list.number")
+                }
+                .help("有序列表（行首输入 1. ）")
+                Button {
+                    editorController.setCurrentParagraphKind(.todo(checked: false))
+                } label: {
+                    Image(systemName: "checklist")
+                }
+                .help("待办（行首输入 [] ）")
+                Divider().frame(height: 16)
+                Button {
+                    Task { await insertSampleImage() }
+                } label: {
+                    Label("插图", systemImage: "photo")
+                }
+                .help("插入示例图片附件（验证 NSTextAttachmentViewProvider）")
+                Button {
+                    editorController.undo()
+                } label: {
+                    Image(systemName: "arrow.uturn.backward")
+                }
+                .help("撤销（⌘Z）")
+                Button {
+                    editorController.redo()
+                } label: {
+                    Image(systemName: "arrow.uturn.forward")
+                }
+                .help("重做（⇧⌘Z）")
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+
+            Spacer()
+
+            if let metrics = lastLoadMetrics {
+                Text(
+                    String(
+                        format: "%d 段 · %.1f ms · 视口 %d 片段",
+                        metrics.blockCount,
+                        metrics.totalOpenMs,
+                        metrics.laidOutFragmentCount
+                    )
+                )
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
+            }
+
+            Button {
+                Task { await model.createStressTestNote(paragraphCount: 5000) }
+            } label: {
+                Label("5000 段压测", systemImage: "gauge.with.dots.needle.67percent")
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .help("生成并打开 5000 段落长笔记，实测 TextKit 2 视口懒布局耗时")
+        }
+    }
+
+    private func insertSampleImage() async {
+        let targetNoteID = note.id
+        let size = NSSize(width: 420, height: 200)
+        let image = NSImage(size: size)
+        image.lockFocus()
+        let gradient = NSGradient(starting: .systemIndigo, ending: .systemTeal)
+        gradient?.draw(in: NSRect(origin: .zero, size: size), angle: 35)
+        let caption = "AI·Note TextKit 2 图片附件预览" as NSString
+        caption.draw(
+            at: NSPoint(x: 24, y: 84),
+            withAttributes: [
+                .font: NSFont.systemFont(ofSize: 20, weight: .semibold),
+                .foregroundColor: NSColor.white,
+            ]
+        )
+        image.unlockFocus()
+
+        guard let tiff = image.tiffRepresentation,
+            let rep = NSBitmapImageRep(data: tiff),
+            let pngData = rep.representation(using: .png, properties: [:])
+        else { return }
+
+        do {
+            let ref = try await model.dependencies.attachments.importData(
+                pngData,
+                fileName: "textkit2-sample-\(Int(Date.now.timeIntervalSince1970)).png",
+                mimeType: "image/png"
+            )
+            // 异步导入返回前确认当前选中的仍是同一篇未移入废纸篓的笔记，防止串写
+            guard !Task.isCancelled,
+                model.selectedNoteID == targetNoteID,
+                model.selectedNote?.isTrashed != true
+            else { return }
+            editorController.insertImageBlock(ref: ref, image: image, width: 420)
+        } catch {
+            guard !Task.isCancelled, model.selectedNoteID == targetNoteID else { return }
+            model.errorMessage = "插入图片失败：\(error.localizedDescription)"
+        }
     }
 
     private func trashBanner(for note: Note) -> some View {
@@ -165,27 +352,10 @@ private struct NoteEditorPane: View {
     }
 
     @ViewBuilder
-    private func contentSection(for note: Note) -> some View {
+    private func nonDocumentContent(for note: Note) -> some View {
         switch note.kind {
         case .document:
-            if model.isLoadingSelectedDetail {
-                ProgressView()
-                    .controlSize(.small)
-                    .padding(.vertical, 12)
-            } else if model.selectedBlocks.isEmpty {
-                Text("空白文档（完整 TextKit 2 编辑器将在 A-02 / M1 接入）")
-                    .foregroundStyle(.tertiary)
-            } else {
-                // 先取快照再编号：切换笔记时 SwiftUI 可能用旧行重新求值，
-                // 行内不能再按下标读取会随时变空的 model.selectedBlocks。
-                let blocks = model.selectedBlocks
-                let numbers = BlockNumbering.listNumbers(for: blocks)
-                VStack(alignment: .leading, spacing: 10) {
-                    ForEach(Array(zip(blocks, numbers)), id: \.0.id) { block, number in
-                        blockView(block, number: number, editable: !note.isTrashed)
-                    }
-                }
-            }
+            EmptyView()
         case .handwriting:
             ContentUnavailableView(
                 "手写画布占位",
@@ -201,93 +371,6 @@ private struct NoteEditorPane: View {
             )
             .frame(minHeight: 260)
         }
-    }
-
-    @ViewBuilder
-    private func blockView(_ block: Block, number: Int, editable: Bool) -> some View {
-        switch block.content {
-        case .heading(let level, let text):
-            richTextView(text)
-                .font(level == 1 ? .title.bold() : level == 2 ? .title2.bold() : .title3.bold())
-                .padding(.top, level == 1 ? 6 : 4)
-        case .paragraph(let text):
-            richTextView(text)
-        case .bulletItem(let text):
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text("•")
-                richTextView(text)
-            }
-        case .numberedItem(let text):
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text("\(number).")
-                    .monospacedDigit()
-                    .foregroundStyle(.secondary)
-                richTextView(text)
-            }
-        case .todo(let checked, let text):
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Button {
-                    Task { await model.toggleTodo(block) }
-                } label: {
-                    Image(systemName: checked ? "checkmark.square.fill" : "square")
-                        .foregroundStyle(checked ? Color.accentColor : Color.secondary)
-                }
-                .buttonStyle(.plain)
-                .disabled(!editable)
-                richTextView(text)
-                    .strikethrough(checked)
-                    .foregroundStyle(checked ? .secondary : .primary)
-            }
-        case .quote(let text):
-            HStack(spacing: 10) {
-                Capsule().fill(.tertiary).frame(width: 3)
-                richTextView(text).foregroundStyle(.secondary)
-            }
-        case .callout(let icon, let text):
-            HStack(alignment: .top, spacing: 8) {
-                Text(icon)
-                richTextView(text)
-            }
-            .padding(12)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 8))
-        case .code(let language, let code):
-            VStack(alignment: .leading, spacing: 4) {
-                if !language.isEmpty {
-                    Text(language).font(.caption2).foregroundStyle(.secondary)
-                }
-                Text(code)
-                    .font(.system(.body, design: .monospaced))
-                    .textSelection(.enabled)
-            }
-            .padding(12)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 8))
-        case .math(let latex):
-            Text(latex)
-                .font(.system(.body, design: .serif))
-                .italic()
-                .padding(8)
-                .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 6))
-        case .ink(let ref):
-            Label(
-                "内嵌手写块（\(Int(ref.width))×\(Int(ref.height))，\(ref.paper.rawValue)）",
-                systemImage: "pencil.tip"
-            )
-            .foregroundStyle(.secondary)
-            .padding(12)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 8))
-        case .divider:
-            Divider().padding(.vertical, 4)
-        default:
-            Text(block.content.plainText)
-        }
-    }
-
-    private func richTextView(_ richText: RichText) -> some View {
-        Text(RichTextRenderer.attributed(richText))
-            .textSelection(.enabled)
     }
 
     private var backlinksSection: some View {
