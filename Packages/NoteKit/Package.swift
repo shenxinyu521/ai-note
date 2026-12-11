@@ -36,7 +36,10 @@ let package = Package(
 
         // MARK: 后端
         .target(name: "NoteStore", dependencies: ["NoteCore", .product(name: "GRDB", package: "GRDB.swift")]),
-        .target(name: "NoteSearch", dependencies: ["NoteCore", "NoteStore"]),
+        .target(
+            name: "NoteSearch",
+            dependencies: ["NoteCore", "NoteStore", .product(name: "GRDB", package: "GRDB.swift")]
+        ),
         .target(name: "NoteSync", dependencies: ["NoteCore", "NoteStore"]),
         .target(name: "NoteAI", dependencies: ["NoteCore", "NoteStore"]),
         .target(name: "NoteIO", dependencies: ["NoteCore", "NoteStore"]),
@@ -50,6 +53,10 @@ let package = Package(
         // MARK: 测试
         .testTarget(name: "NoteCoreTests", dependencies: ["NoteCore", "NoteCoreTesting"]),
         .testTarget(name: "NoteStoreTests", dependencies: ["NoteStore", "NoteCoreTesting"]),
+        .testTarget(
+            name: "NoteSearchTests",
+            dependencies: ["NoteSearch", "NoteCore", "NoteStore", .product(name: "GRDB", package: "GRDB.swift")]
+        ),
         .testTarget(name: "NoteEditorTests", dependencies: ["NoteEditor", "NoteCore", "NoteDesign"]),
     ]
 )
