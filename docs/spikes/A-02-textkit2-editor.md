@@ -77,7 +77,7 @@ ADR-05 与 `docs/02-技术架构.md` 第 7、14 节将表格列为编辑器最�
 
 - `make check-deps`：通过（14 个 target，确认 `NoteEditor` 仅依赖 `NoteCore` 与 `NoteDesign`）。
 - `make lint`：通过（`swift format lint --strict` 零格式问题）。
-- `NoteEditorTests`（13/13 全部通过，总耗时 < 1 s）：
+- `NoteEditorTests`（14/14 全部通过，总耗时 < 1 s）：
   - TextKit 2 管线验证（`textLayoutManager != nil`、`textContentStorage != nil`）。
   - 11 种块与行内 `Mark` 往返无损 + `InMemoryRepository.apply` 契约闭环。
   - 7 种行首 Markdown 快捷语法转换 + 回车续行/空行退列表/行首退格降级。

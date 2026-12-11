@@ -71,6 +71,11 @@ public final class BlockTextView: NSTextView {
         textLayoutManager != nil && textContentStorage != nil
     }
 
+    /// 是否存在尚未超过防抖窗口冲刷上报的本地编辑。
+    public var hasUnflushedChanges: Bool {
+        hasPendingUnflushedChange
+    }
+
     public override var undoManager: UndoManager? {
         editorUndoManager
     }

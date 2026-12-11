@@ -2,7 +2,37 @@ import AppKit
 import Foundation
 import NoteCore
 import NoteEditor
+import Observation
+import SwiftUI
 import Testing
+
+@MainActor
+@Observable
+private final class EditorHostHarnessModel {
+    var noteID: NoteID
+    var blocks: [Block]
+
+    init(noteID: NoteID, blocks: [Block]) {
+        self.noteID = noteID
+        self.blocks = blocks
+    }
+}
+
+private struct EditorHostHarnessView: View {
+    @Bindable var model: EditorHostHarnessModel
+    let controller: NoteEditorController
+    let onConfirmedChange: (NoteID, BlockChangeSet, [Block]) -> Void
+
+    var body: some View {
+        NoteEditorView(
+            noteID: model.noteID,
+            blocks: model.blocks,
+            isEditable: true,
+            controller: controller,
+            onConfirmedChange: onConfirmedChange
+        )
+    }
+}
 
 @Suite("NoteEditor TextKit 2 编辑器 Spike 测试")
 @MainActor
@@ -591,5 +621,98 @@ struct NoteEditorTests {
         let (blocks, _) = textView.currentBlocksAndChangeSet()
         #expect(blocks.count == 1)
         #expect(blocks[0].content == .paragraph(RichText(runs: [TextRun("纯文本标题", marks: [])])))
+    }
+
+    @Test("14. 连续本地编辑 S1→S2 后收到滞后回声 S1 不回滚内容也不清空撤销栈，空闲时外部更新 S_ext 正常生效")
+    func staleLocalEchoDoesNotRevertNewerEditOrClearUndoStack() throws {
+        let noteID = UUID()
+        let todo1 = Block(
+            noteID: noteID, sortKey: SortKey.between(nil, nil), content: .todo(checked: false, text: "任务一"))
+        let todo2 = Block(
+            noteID: noteID,
+            sortKey: SortKey.between(todo1.sortKey, nil),
+            content: .todo(checked: false, text: "任务二")
+        )
+        let s0 = [todo1, todo2]
+
+        let harness = EditorHostHarnessModel(noteID: noteID, blocks: s0)
+        let controller = NoteEditorController()
+        var emittedSnapshots: [[Block]] = []
+
+        let hosting = NSHostingView(
+            rootView: EditorHostHarnessView(
+                model: harness,
+                controller: controller,
+                onConfirmedChange: { _, _, snapshot in
+                    emittedSnapshots.append(snapshot)
+                }
+            )
+        )
+        hosting.frame = NSRect(x: 0, y: 0, width: 720, height: 500)
+        let window = NSWindow(
+            contentRect: hosting.frame,
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        window.contentView = hosting
+        hosting.layoutSubtreeIfNeeded()
+
+        func findBlockTextView(in view: NSView) -> BlockTextView? {
+            if let tv = view as? BlockTextView { return tv }
+            for sub in view.subviews {
+                if let found = findBlockTextView(in: sub) { return found }
+            }
+            return nil
+        }
+
+        let textView = try #require(findBlockTextView(in: hosting))
+        let undoManager = try #require(textView.undoManager)
+
+        // 连续两次同步触发已确认变更：S1（勾选任务一）→ S2（再勾选任务二），均尚未收到仓库回声
+        #expect(textView.toggleTodo(blockID: todo1.id))
+        #expect(textView.toggleTodo(blockID: todo2.id))
+        #expect(emittedSnapshots.count == 2)
+        let s1 = emittedSnapshots[0]
+        let s2 = emittedSnapshots[1]
+        #expect(undoManager.canUndo)
+
+        // 模拟仓库滞后回推第 1 次写库回声 S1：绝不能把编辑器回滚到 S1，也不能清空撤销栈
+        harness.blocks = s1
+        hosting.layoutSubtreeIfNeeded()
+        let (afterS1Echo, _) = textView.currentBlocksAndChangeSet()
+        #expect(afterS1Echo.map(\.content) == s2.map(\.content))
+        #expect(undoManager.canUndo)
+
+        // 模拟第 2 次写库回声 S2 到达：基线同步完成，差异归零，撤销栈仍完整保留
+        harness.blocks = s2
+        hosting.layoutSubtreeIfNeeded()
+        let (afterS2Echo, diffAfterS2) = textView.currentBlocksAndChangeSet()
+        #expect(afterS2Echo.map(\.content) == s2.map(\.content))
+        #expect(diffAfterS2.isEmpty)
+        #expect(undoManager.canUndo)
+
+        // 在 300ms 防抖窗口内存在未冲刷本地打字时，收到旧快照 S1 同样不得覆盖本地输入
+        window.makeFirstResponder(textView)
+        textView.setSelectedRange(NSRange(location: (textView.string as NSString).length, length: 0))
+        textView.insertText("补充", replacementRange: NSRange(location: NSNotFound, length: 0))
+        #expect(textView.string.hasSuffix("补充"))
+        harness.blocks = s1
+        hosting.layoutSubtreeIfNeeded()
+        #expect(textView.string.hasSuffix("补充"))
+
+        // 冲刷并让最新快照 S3 回声落地，编辑器回到空闲已同步态
+        textView.flushPendingConfirmedChange()
+        let s3 = try #require(emittedSnapshots.last)
+        harness.blocks = s3
+        hosting.layoutSubtreeIfNeeded()
+
+        // 空闲态下收到真正来自远端/外部的新快照 S_ext，应正常更新编辑器内容
+        let sExt = [
+            Block(noteID: noteID, sortKey: SortKey.between(nil, nil), content: .paragraph("来自同步的外部更新"))
+        ]
+        harness.blocks = sExt
+        hosting.layoutSubtreeIfNeeded()
+        #expect(textView.string == "来自同步的外部更新")
     }
 }

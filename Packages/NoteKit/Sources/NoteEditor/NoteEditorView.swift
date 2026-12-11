@@ -126,14 +126,8 @@ public struct NoteEditorView: NSViewRepresentable {
         // 中文输入法组合态期间绝不覆盖文档内容
         guard !textView.hasMarkedText() else { return }
 
-        // 若外部推送的块与编辑器刚刚上报的快照一致，直接跳过重载以保留光标、滚动与撤销栈
-        if context.coordinator.matchesLastSnapshot(blocks) {
-            textView.acceptBaseline(blocks)
-            return
-        }
-
-        context.coordinator.loadExternalUpdate(
-            blocks: blocks,
+        context.coordinator.reconcileIncomingBlocks(
+            blocks,
             noteID: noteID,
             attachmentStore: attachmentStore
         )
@@ -156,10 +150,21 @@ public struct NoteEditorView: NSViewRepresentable {
 
     @MainActor
     public final class Coordinator {
+        private struct BlockSignature: Equatable {
+            let id: BlockID
+            let content: BlockContent
+            let sortKey: String
+            let parentID: BlockID?
+        }
+
         var loadedNoteID: NoteID?
         weak var textView: BlockTextView?
         var onLoadMetrics: ((EditorLoadMetrics) -> Void)?
-        private var lastSyncedSignature: [(BlockID, BlockContent, String, BlockID?)] = []
+
+        /// 最近一次已被仓库确认（初始加载、外部更新或回声追平）的快照签名。
+        private var acknowledgedSignature: [BlockSignature] = []
+        /// 尚未收到仓库回声的本地已上报快照 FIFO 队列，防止滞后回声覆盖后续本地编辑。
+        private var pendingLocalSignatures: [[BlockSignature]] = []
         private var pendingMetricsTask: Task<Void, Never>?
 
         init(noteID: NoteID) {
@@ -169,7 +174,8 @@ public struct NoteEditorView: NSViewRepresentable {
 
         func loadInitial(blocks: [Block], noteID: NoteID, attachmentStore: (any AttachmentStore)?) {
             loadedNoteID = noteID
-            lastSyncedSignature = signature(of: blocks)
+            acknowledgedSignature = signature(of: blocks)
+            pendingLocalSignatures.removeAll()
             guard let textView else { return }
             let baseMetrics = textView.load(
                 blocks: blocks,
@@ -180,10 +186,43 @@ public struct NoteEditorView: NSViewRepresentable {
             scheduleDeferredViewportMetrics(baseMetrics: baseMetrics, noteID: noteID)
         }
 
+        func reconcileIncomingBlocks(_ blocks: [Block], noteID: NoteID, attachmentStore: (any AttachmentStore)?) {
+            guard let textView else { return }
+            let incoming = signature(of: blocks)
+
+            // 1) 与上次已确认快照一致（SwiftUI 重绘或旧状态重复下发）：不重载；仅本地空闲时同步基线
+            if incoming == acknowledgedSignature {
+                if pendingLocalSignatures.isEmpty && !textView.hasUnflushedChanges {
+                    textView.acceptBaseline(blocks)
+                }
+                return
+            }
+
+            // 2) 命中本地已上报的在途快照队列：消费该条及更早的回声并跳过重载，不破坏当前编辑与撤销栈；
+            //    仅当队列彻底追平且无防抖中未冲刷编辑时才更新基线。
+            if let matchIndex = pendingLocalSignatures.firstIndex(of: incoming) {
+                pendingLocalSignatures.removeFirst(matchIndex + 1)
+                acknowledgedSignature = incoming
+                if pendingLocalSignatures.isEmpty && !textView.hasUnflushedChanges {
+                    textView.acceptBaseline(blocks)
+                }
+                return
+            }
+
+            // 3) 仍有未冲刷本地打字（300ms 防抖窗口内）或仍有在途本地快照尚未回声时，不覆盖用户当前编辑
+            if textView.hasUnflushedChanges || !pendingLocalSignatures.isEmpty {
+                return
+            }
+
+            // 4) 本地空闲且收到真正的新外部快照：执行外部更新
+            loadExternalUpdate(blocks: blocks, noteID: noteID, attachmentStore: attachmentStore)
+        }
+
         func loadExternalUpdate(blocks: [Block], noteID: NoteID, attachmentStore: (any AttachmentStore)?) {
             guard let textView else { return }
             let savedSelection = textView.selectedRange()
-            lastSyncedSignature = signature(of: blocks)
+            acknowledgedSignature = signature(of: blocks)
+            pendingLocalSignatures.removeAll()
             let baseMetrics = textView.load(
                 blocks: blocks,
                 noteID: noteID,
@@ -230,22 +269,13 @@ public struct NoteEditorView: NSViewRepresentable {
         }
 
         func recordLocalSnapshot(_ blocks: [Block]) {
-            lastSyncedSignature = signature(of: blocks)
+            pendingLocalSignatures.append(signature(of: blocks))
         }
 
-        func matchesLastSnapshot(_ blocks: [Block]) -> Bool {
-            let incoming = signature(of: blocks)
-            guard incoming.count == lastSyncedSignature.count else { return false }
-            for (lhs, rhs) in zip(incoming, lastSyncedSignature) {
-                if lhs.0 != rhs.0 || lhs.1 != rhs.1 || lhs.2 != rhs.2 || lhs.3 != rhs.3 {
-                    return false
-                }
+        private func signature(of blocks: [Block]) -> [BlockSignature] {
+            blocks.map {
+                BlockSignature(id: $0.id, content: $0.content, sortKey: $0.sortKey, parentID: $0.parentID)
             }
-            return true
-        }
-
-        private func signature(of blocks: [Block]) -> [(BlockID, BlockContent, String, BlockID?)] {
-            blocks.map { ($0.id, $0.content, $0.sortKey, $0.parentID) }
         }
     }
 }
