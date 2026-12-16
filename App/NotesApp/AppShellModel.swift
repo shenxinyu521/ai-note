@@ -1,6 +1,7 @@
 import Foundation
 import NoteCore
 import NoteEditor
+import NoteInk
 import Observation
 import SwiftUI
 
@@ -50,6 +51,8 @@ struct NoteBacklinksState: Equatable {
 final class AppShellModel {
     let dependencies: AppDependencies
     let titleDebounceDuration: Duration
+    /// 所有手写画布共用的读写入口：保存串行执行，切回笔记时先读还没写完的数据
+    let inkLibrary: InkLibrary
 
     var selection: SidebarDestination? = .all
     var selectedNoteID: NoteID? {
@@ -88,6 +91,7 @@ final class AppShellModel {
     init(dependencies: AppDependencies, titleDebounceDuration: Duration = .milliseconds(300)) {
         self.dependencies = dependencies
         self.titleDebounceDuration = titleDebounceDuration
+        self.inkLibrary = InkLibrary(store: dependencies.ink)
     }
 
     var activeDestination: SidebarDestination { selection ?? .all }

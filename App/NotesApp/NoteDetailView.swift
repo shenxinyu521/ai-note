@@ -1,6 +1,7 @@
 import AppKit
 import NoteCore
 import NoteEditor
+import NoteInk
 import SwiftUI
 
 enum NoteLinkURL {
@@ -357,12 +358,20 @@ private struct NoteEditorPane: View {
         case .document:
             EmptyView()
         case .handwriting:
-            ContentUnavailableView(
-                "手写画布占位",
-                systemImage: "pencil.tip",
-                description: Text("NoteInk 手写引擎将在 A-03 / M4 接入。")
-            )
-            .frame(minHeight: 260)
+            if model.isLoadingSelectedDetail {
+                ProgressView()
+                    .controlSize(.small)
+                    .frame(maxWidth: .infinity, minHeight: 260)
+            } else if let inkRef = firstInkRef(in: model.selectedBlocks) {
+                InkNoteView(inkRef: inkRef, library: model.inkLibrary, isEditable: !note.isTrashed)
+            } else {
+                ContentUnavailableView(
+                    "没有手写内容",
+                    systemImage: "pencil.tip",
+                    description: Text("这篇手写笔记里没有手写块。")
+                )
+                .frame(minHeight: 260)
+            }
         case .whiteboard:
             ContentUnavailableView(
                 "无限白板占位",
@@ -371,6 +380,13 @@ private struct NoteEditorPane: View {
             )
             .frame(minHeight: 260)
         }
+    }
+
+    private func firstInkRef(in blocks: [Block]) -> InkRef? {
+        for block in blocks {
+            if case .ink(let ref) = block.content { return ref }
+        }
+        return nil
     }
 
     private var backlinksSection: some View {
