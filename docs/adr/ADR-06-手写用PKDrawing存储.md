@@ -29,9 +29,9 @@ A-03 结论：可行，维持本决策。
 
 ## 实现注意
 
-- 创建笔画的进程必须有 Bundle ID，否则直接崩溃。所以创建笔画的测试要用 XCTest，不能用 `swift test` 里的 Swift Testing。
+- 创建笔画的进程必须有 Bundle ID，否则直接崩溃。SwiftPM 跑 Swift Testing 的宿主进程没有 Bundle ID，所以凡是创建笔画的测试一律用 XCTest；以后的命令行工具要嵌入 Info.plist。
 - `dataRepresentation()` 的字节不稳定，不要比较字节，比较 `PKDrawing` 本身（`==`）。
-- 钢笔墨迹忽略压力。
+- 钢笔墨水完全忽略 `force`，压感要换算成线宽写进 `size`。实测实际线宽 = 2 × `size` − 4，`size` ≤ 2 时什么都画不出来。
 - iPad 上用新墨水（`requiredContentVersion` 更高）写的内容，Mac 端不支持时只读显示，不能覆盖保存。
 - 切换鼠标事件合并（`NSEvent.isMouseCoalescingEnabled`）每次约 4.7 毫秒，所以改成画布进入窗口时关闭、离开时恢复，不在每一笔切换。
 
