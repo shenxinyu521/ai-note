@@ -81,9 +81,13 @@ private func textBackgrounds(in appearance: Appearance) throws -> [(String, RGBA
     return [
         ("windowBackground", try #require(resolve(.windowBackground, in: appearance))),
         ("contentBackground", content),
-        ("secondaryBackground", try #require(resolve(.secondaryBackground, in: appearance))),
         ("cardBackground", card.composited(over: content)),
     ]
+}
+
+/// 把实测对比度打到测试输出里：不同系统版本的系统颜色取值不同（比如 macOS 26 和 27），CI 日志里能看到最低系统上的数值。
+private func report(_ appearance: Appearance, _ token: NoteColor, on background: String, _ ratio: Double) {
+    print("对比度（\(appearance)）\(token) 在 \(background) 上：\(String(format: "%.2f", ratio))")
 }
 
 /// 浅色和深色下取值相同的颜色：`textOnAccent` 两种外观都是白色；
@@ -117,6 +121,7 @@ struct NoteColorTests {
         let text = try #require(resolve(.primaryText, in: appearance))
         for (name, background) in try textBackgrounds(in: appearance) {
             let ratio = text.contrast(on: background)
+            report(appearance, .primaryText, on: name, ratio)
             #expect(ratio >= 4.5, "\(appearance) 下 primaryText 在 \(name) 上只有 \(ratio)")
         }
     }
@@ -127,6 +132,7 @@ struct NoteColorTests {
             let text = try #require(resolve(token, in: appearance))
             for (name, background) in try textBackgrounds(in: appearance) {
                 let ratio = text.contrast(on: background)
+                report(appearance, token, on: name, ratio)
                 #expect(ratio >= 3, "\(appearance) 下 \(token) 在 \(name) 上只有 \(ratio)")
             }
         }
@@ -138,6 +144,7 @@ struct NoteColorTests {
         let text = try #require(resolve(.textOnAccent, in: appearance))
         let background = try #require(resolve(.placeholderBackground, in: appearance))
         let ratio = text.contrast(on: background)
+        report(appearance, .textOnAccent, on: "placeholderBackground", ratio)
         #expect(ratio >= 3, "\(appearance) 下占位图文字只有 \(ratio)")
     }
 

@@ -15,8 +15,6 @@ public enum NoteColor: String, CaseIterable, Sendable {
     case windowBackground
     /// 内容区背景：编辑区、列表这类承载内容的区域。
     case contentBackground
-    /// 比内容区低一层的背景，比如页面以外的留白。
-    case secondaryBackground
     /// 卡片背景：叠在其他背景上的半透明填充，比如反向链接条目。
     case cardBackground
     /// 占位图背景：示例图片、图片加载出来之前的占位块。上面的文字用 `textOnAccent`，并且只用大号或粗体字。
@@ -58,7 +56,6 @@ public enum NoteColor: String, CaseIterable, Sendable {
         switch self {
         case .windowBackground: .windowBackgroundColor
         case .contentBackground: .textBackgroundColor
-        case .secondaryBackground: .underPageBackgroundColor
         case .cardBackground: .tertiarySystemFill
         case .placeholderBackground: .systemIndigo
         case .primaryText: .labelColor
