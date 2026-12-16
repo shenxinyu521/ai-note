@@ -67,7 +67,7 @@ public final class InkLibrary {
         // 排队期间又有新的保存：跳过，让新的那次去写
         guard let entry = pending[drawingID], entry.generation == myGeneration else { return }
         let drawing = entry.drawing
-        // 序列化放到后台线程（500 笔约 10 毫秒），不占主线程
+        // 序列化放到后台线程（500 笔 × 60 点约 2 ms，进程里第一次约 11 ms），不占主线程
         let data = await Task.detached(priority: .utility) { InkDrawingCodec.encode(drawing) }.value
         do {
             try await store.save(drawingID, data: data)
