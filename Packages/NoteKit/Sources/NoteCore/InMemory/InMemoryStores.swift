@@ -1,8 +1,8 @@
 import CryptoKit
 import Foundation
-import UniformTypeIdentifiers
 
 /// 内存版附件存储。附件写到一个临时目录（`url(for:)` 需要返回真实文件），进程退出后由系统清理。
+/// `importFile` 会把整个文件读进内存，只适合开发和测试；真正的实现是 NoteStore 的 `FileAttachmentStore`。
 public actor InMemoryAttachmentStore: AttachmentStore {
     private let directory: URL
     private var known: Set<String> = []
@@ -14,12 +14,12 @@ public actor InMemoryAttachmentStore: AttachmentStore {
 
     public func importFile(at url: URL) async throws -> AttachmentRef {
         let data = try Data(contentsOf: url)
-        let mime = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
+        let mime = AttachmentRef.mimeType(forFileExtension: url.pathExtension)
         return try await importData(data, fileName: url.lastPathComponent, mimeType: mime)
     }
 
     public func importData(_ data: Data, fileName: String, mimeType: String) async throws -> AttachmentRef {
-        let hash = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        let hash = AttachmentRef.hexString(SHA256.hash(data: data))
         if !known.contains(hash) {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             try data.write(to: directory.appendingPathComponent(hash), options: .atomic)
@@ -29,7 +29,10 @@ public actor InMemoryAttachmentStore: AttachmentStore {
     }
 
     public func url(for ref: AttachmentRef) async throws -> URL {
-        guard known.contains(ref.sha256) else { throw NoteCoreError.invalid("附件不存在：\(ref.sha256)") }
+        guard AttachmentRef.isValidSHA256(ref.sha256) else {
+            throw NoteCoreError.invalid("附件 sha256 格式不对：\(ref.sha256)")
+        }
+        guard known.contains(ref.sha256) else { throw NoteCoreError.attachmentNotFound(sha256: ref.sha256) }
         return directory.appendingPathComponent(ref.sha256)
     }
 }

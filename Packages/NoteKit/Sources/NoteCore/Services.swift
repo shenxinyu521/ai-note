@@ -77,11 +77,22 @@ public protocol NoteRepository: Sendable {
 
 // MARK: - 附件与手写数据
 
+/// 附件按内容寻址：ref 的 sha256 是内容的 SHA-256（64 位十六进制小写），内容相同的附件只存一份。
+/// AttachmentStoreContract 会逐条检查下面写的行为。
 public protocol AttachmentStore: Sendable {
-    /// 导入文件；内容相同的文件只存一份，返回同一个 ref（fileName 可以不同）。
+    /// 导入文件，返回的 ref 里 fileName 是这个文件的名字，mimeType 按扩展名推断
+    /// （推断不出时为 `application/octet-stream`）。
+    /// - 内容相同的文件只存一份，返回的 sha256 相同；fileName、mimeType 取这次导入的值。
+    /// - 同样的内容并发导入也都成功，存储里仍只有一份完整的内容。
+    /// - 读不了文件（不存在、没有权限）时抛错，什么都不写入。
+    /// - 沙盒里用户选的文件（安全作用域 URL）由调用方在调用前 `startAccessingSecurityScopedResource()`，
+    ///   返回后再 `stopAccessingSecurityScopedResource()`。
     func importFile(at url: URL) async throws -> AttachmentRef
+    /// 导入内存里的数据（比如粘贴的图片），去重规则同 `importFile`；fileName、mimeType 原样写进 ref。
     func importData(_ data: Data, fileName: String, mimeType: String) async throws -> AttachmentRef
-    /// 附件在本地的位置；附件不存在（比如还没同步下来）时抛出 `notFound`。
+    /// 附件在本地的位置，读出的字节和导入时完全一致。只看 sha256，不看 fileName 和 mimeType。
+    /// - 本地没有这份附件（比如还没同步下来）时抛出 `NoteCoreError.attachmentNotFound`。
+    /// - sha256 不是 64 位十六进制小写时抛出 `NoteCoreError.invalid`。
     func url(for ref: AttachmentRef) async throws -> URL
 }
 

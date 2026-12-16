@@ -162,6 +162,8 @@ public struct AIAnswerChunk: Hashable, Sendable {
 
 public enum NoteCoreError: Error, Hashable, Sendable {
     case notFound(UUID)
+    /// 本地没有这份附件。附件还没同步下来是正常情况，界面应显示占位，而不是报错。
+    case attachmentNotFound(sha256: String)
     /// 块不属于这篇笔记
     case blockNoteMismatch(block: BlockID, expected: NoteID)
     case invalid(String)
