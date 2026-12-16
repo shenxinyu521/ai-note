@@ -1,5 +1,6 @@
 import AppKit
 import NoteCore
+import NoteDesign
 import NoteEditor
 import NoteInk
 import SwiftUI
@@ -35,7 +36,7 @@ enum RichTextRenderer {
                 switch mark {
                 case .noteLink(let targetNoteID, _):
                     part.link = NoteLinkURL.url(for: targetNoteID)
-                    part.foregroundColor = .accentColor
+                    part.foregroundColor = NoteColor.accent.color
                     part.underlineStyle = .single
                 case .link(let externalURL):
                     part.link = externalURL
@@ -86,7 +87,7 @@ private struct NoteEditorPane: View {
                 documentLayout(for: note)
             } else {
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 16) {
+                    VStack(alignment: .leading, spacing: NoteSpacing.lg) {
                         headerSection(for: note)
                         Divider()
                         nonDocumentContent(for: note)
@@ -95,7 +96,7 @@ private struct NoteEditorPane: View {
                             backlinksSection
                         }
                     }
-                    .padding(24)
+                    .padding(NoteSpacing.xl)
                     .frame(maxWidth: 760, alignment: .leading)
                     .frame(maxWidth: .infinity, alignment: .center)
                 }
@@ -120,15 +121,15 @@ private struct NoteEditorPane: View {
     /// 绝不嵌套在外层 SwiftUI `ScrollView` 中，以保证 5000 段视口懒布局生效。
     private func documentLayout(for note: Note) -> some View {
         VStack(spacing: 0) {
-            VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: NoteSpacing.md) {
                 headerSection(for: note)
                 if !note.isTrashed {
                     editorToolbar
                 }
             }
-            .padding(.horizontal, 24)
-            .padding(.top, 20)
-            .padding(.bottom, 12)
+            .padding(.horizontal, NoteSpacing.xl)
+            .padding(.top, NoteSpacing.lg)
+            .padding(.bottom, NoteSpacing.md)
             .frame(maxWidth: .infinity, alignment: .leading)
 
             Divider()
@@ -166,17 +167,17 @@ private struct NoteEditorPane: View {
                 Divider()
                 ScrollView {
                     backlinksSection
-                        .padding(.horizontal, 24)
-                        .padding(.vertical, 12)
+                        .padding(.horizontal, NoteSpacing.xl)
+                        .padding(.vertical, NoteSpacing.md)
                 }
                 .frame(maxHeight: 150)
-                .background(.bar)
+                .background(NoteMaterial.bar)
             }
         }
     }
 
     private var editorToolbar: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: NoteSpacing.xs) {
             Group {
                 Button("正文") { editorController.setCurrentParagraphKind(.paragraph) }
                 Button("H1") { editorController.setCurrentParagraphKind(.heading(level: 1)) }
@@ -235,8 +236,9 @@ private struct NoteEditorPane: View {
                         metrics.laidOutFragmentCount
                     )
                 )
-                .font(.caption.monospacedDigit())
-                .foregroundStyle(.secondary)
+                .font(NoteFont.caption.font.monospacedDigit())
+                .foregroundStyle(NoteColor.secondaryText)
+                .lineLimit(1)
             }
 
             Button {
@@ -255,15 +257,17 @@ private struct NoteEditorPane: View {
         let size = NSSize(width: 420, height: 200)
         let image = NSImage(size: size)
         image.lockFocus()
-        let gradient = NSGradient(starting: .systemIndigo, ending: .systemTeal)
-        gradient?.draw(in: NSRect(origin: .zero, size: size), angle: 35)
+        NoteColor.placeholderBackground.nsColor.setFill()
+        NSRect(origin: .zero, size: size).fill()
         let caption = "AI·Note TextKit 2 图片附件预览" as NSString
+        let captionAttributes: [NSAttributedString.Key: Any] = [
+            .font: NoteFont.sectionTitle.nsFont,
+            .foregroundColor: NoteColor.textOnAccent.nsColor,
+        ]
+        let captionHeight = caption.size(withAttributes: captionAttributes).height
         caption.draw(
-            at: NSPoint(x: 24, y: 84),
-            withAttributes: [
-                .font: NSFont.systemFont(ofSize: 20, weight: .semibold),
-                .foregroundColor: NSColor.white,
-            ]
+            at: NSPoint(x: NoteSpacing.xl, y: (size.height - captionHeight) / 2),
+            withAttributes: captionAttributes
         )
         image.unlockFocus()
 
@@ -293,7 +297,7 @@ private struct NoteEditorPane: View {
     private func trashBanner(for note: Note) -> some View {
         HStack {
             Label("此笔记位于废纸篓中，恢复后可继续编辑。", systemImage: "trash")
-                .font(.callout)
+                .font(NoteFont.callout.font)
             Spacer()
             Button("恢复") {
                 Task { await model.restore(note.id) }
@@ -302,17 +306,17 @@ private struct NoteEditorPane: View {
                 model.pendingPermanentDelete = note
             }
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
-        .background(.bar)
+        .padding(.horizontal, NoteSpacing.lg)
+        .padding(.vertical, NoteSpacing.sm)
+        .background(NoteMaterial.bar)
     }
 
     private func headerSection(for note: Note) -> some View {
         let title = model.displayTitle(for: note)
-        return VStack(alignment: .leading, spacing: 8) {
+        return VStack(alignment: .leading, spacing: NoteSpacing.sm) {
             if note.isTrashed {
                 Text(title.isEmpty ? "未命名笔记" : title)
-                    .font(.largeTitle.bold())
+                    .font(NoteFont.title.font)
             } else {
                 TitleTextField(
                     noteID: note.id,
@@ -328,18 +332,18 @@ private struct NoteEditorPane: View {
                 .fixedSize(horizontal: false, vertical: true)
             }
 
-            HStack(spacing: 12) {
+            HStack(spacing: NoteSpacing.md) {
                 Label(note.kind.displayName, systemImage: note.kind.systemImage)
                 if let notebookName = model.notebookName(for: note.notebookID) {
                     Label(notebookName, systemImage: "folder")
                 }
                 Text("更新于 \(note.updatedAt.formatted(date: .abbreviated, time: .shortened))")
             }
-            .font(.caption)
-            .foregroundStyle(.secondary)
+            .font(NoteFont.caption.font)
+            .foregroundStyle(NoteColor.secondaryText)
 
             if !note.tags.isEmpty {
-                HStack(spacing: 6) {
+                HStack(spacing: NoteSpacing.sm) {
                     ForEach(note.tags.sorted(), id: \.self) { tag in
                         Button("#\(tag)") {
                             model.selection = .tag(tag)
@@ -390,25 +394,25 @@ private struct NoteEditorPane: View {
     }
 
     private var backlinksSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: NoteSpacing.sm) {
             Text("反向链接（\(model.selectedBacklinks.count)）")
-                .font(.headline)
-                .foregroundStyle(.secondary)
+                .font(NoteFont.headline.font)
+                .foregroundStyle(NoteColor.secondaryText)
             ForEach(model.selectedBacklinks, id: \.sourceBlock) { hit in
                 Button {
                     model.navigateToNote(hit.sourceNote)
                 } label: {
-                    VStack(alignment: .leading, spacing: 2) {
+                    VStack(alignment: .leading, spacing: NoteSpacing.xxs) {
                         Label(model.noteTitle(for: hit.sourceNote), systemImage: "link")
-                            .font(.subheadline.weight(.medium))
+                            .font(NoteFont.subheadline.font.weight(.medium))
                         Text(hit.context)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .font(NoteFont.caption.font)
+                            .foregroundStyle(NoteColor.secondaryText)
                             .lineLimit(2)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(8)
-                    .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 6))
+                    .padding(NoteSpacing.sm)
+                    .background(NoteColor.cardBackground, in: RoundedRectangle(cornerRadius: NoteRadius.medium))
                 }
                 .buttonStyle(.plain)
             }
