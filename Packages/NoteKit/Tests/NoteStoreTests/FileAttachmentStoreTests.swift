@@ -72,7 +72,7 @@ struct FileAttachmentStoreTests {
             _ = try await store.importData(data, fileName: "x", mimeType: "image/jpeg")
             #expect(try Data(contentsOf: try await store.url(for: ref)) == data)
 
-            // 最终路径被一个目录或符号链接占了：不信任，用正确内容替换
+            // 最终路径被符号链接占了（即使指向内容正确的文件）：不信任，用正确内容替换
             try FileManager.default.removeItem(at: stored)
             try FileManager.default.createSymbolicLink(at: stored, withDestinationURL: source)
             await #expect(throws: NoteCoreError.attachmentNotFound(sha256: ref.sha256)) {
@@ -83,6 +83,27 @@ struct FileAttachmentStoreTests {
             #expect(values.isSymbolicLink == false && values.isRegularFile == true)
             #expect(try Data(contentsOf: stored) == data)
             #expect(try storedFiles(library).count == 1)
+            #expect(try incomingFiles(library).isEmpty)
+        }
+    }
+
+    @Test func directoryAtDestinationIsLeftAloneAndImportThrows() async throws {
+        try await withLibrary { library in
+            let store = FileAttachmentStore(libraryDirectory: library)
+            let data = Data("被目录占住的附件".utf8)
+            let sha256 = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+            let occupied = library.appending(path: "attachments/\(sha256.prefix(2))/\(sha256)/里面的东西.txt")
+            try FileManager.default.createDirectory(
+                at: occupied.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data("别删我".utf8).write(to: occupied)
+
+            await #expect(throws: (any Error).self) {
+                try await store.importData(data, fileName: "a.txt", mimeType: "text/plain")
+            }
+            let ref = AttachmentRef(
+                sha256: sha256, mimeType: "text/plain", fileName: "a.txt", byteCount: Int64(data.count))
+            await #expect(throws: NoteCoreError.attachmentNotFound(sha256: sha256)) { try await store.url(for: ref) }
+            #expect(try Data(contentsOf: occupied) == Data("别删我".utf8))
             #expect(try incomingFiles(library).isEmpty)
         }
     }
