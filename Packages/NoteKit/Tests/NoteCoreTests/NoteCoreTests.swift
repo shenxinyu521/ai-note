@@ -11,6 +11,14 @@ struct InMemoryContractTests {
     }
 }
 
+@Suite("InMemoryAttachmentStore 契约")
+struct InMemoryAttachmentStoreContractTests {
+    @Test(arguments: AttachmentStoreContract.checks)
+    func contract(_ check: AttachmentStoreContract.Check) async throws {
+        try await check.run(InMemoryAttachmentStore())
+    }
+}
+
 @Suite("SortKey")
 struct SortKeyTests {
     @Test func betweenIsStrictlyBetween() {
