@@ -169,13 +169,14 @@ public struct InkEventReader {
         }
     }
 
-    /// 读一个采样点。`location` 由调用方换算成画布坐标后传入。
-    public func sample(from event: NSEvent, at location: CGPoint) -> InkSample {
+    /// 读一个采样点。`location` 由调用方换算成画布坐标后传入；`time` 是采样时间，
+    /// 通常是 `InkEventTiming.sampleTime(eventTime: event.timestamp, handlerStart:)`。
+    public func sample(from event: NSEvent, at location: CGPoint, time: TimeInterval) -> InkSample {
         if Self.isTabletEvent(event) {
             let pointer = proximity.isInProximity ? proximity.pointer : .unknownTablet
             return InkSample(
                 location: location,
-                timestamp: event.timestamp,
+                timestamp: time,
                 pressure: Double(event.pressure),
                 tilt: CGPoint(x: event.tilt.x, y: event.tilt.y),
                 rotation: Double(event.rotation),
@@ -184,9 +185,9 @@ public struct InkEventReader {
         }
         if let trackpadPressure {
             return InkSample(
-                location: location, timestamp: event.timestamp, pressure: trackpadPressure,
+                location: location, timestamp: time, pressure: trackpadPressure,
                 pointer: .forceTouchTrackpad)
         }
-        return InkSample(location: location, timestamp: event.timestamp, pointer: .mouse)
+        return InkSample(location: location, timestamp: time, pointer: .mouse)
     }
 }

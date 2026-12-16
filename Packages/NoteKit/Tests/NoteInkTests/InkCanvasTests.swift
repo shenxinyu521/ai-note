@@ -31,11 +31,14 @@ final class CanvasHarness {
         canvas.layoutSubtreeIfNeeded()
     }
 
-    /// 视图坐标（y 向下）处的鼠标事件。时间戳取当前时刻，和真实事件同一时基。
-    func mouseEvent(_ type: NSEvent.EventType, at viewPoint: CGPoint, pressure: Float = 1) -> NSEvent {
+    /// 视图坐标（y 向下）处的鼠标事件。时间戳默认取当前时刻，和真实事件同一时基。
+    func mouseEvent(
+        _ type: NSEvent.EventType, at viewPoint: CGPoint, pressure: Float = 1, timestamp: TimeInterval? = nil
+    ) -> NSEvent {
         let windowPoint = canvas.convert(viewPoint, to: nil)
         return NSEvent.mouseEvent(
-            with: type, location: windowPoint, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+            with: type, location: windowPoint, modifierFlags: [],
+            timestamp: timestamp ?? ProcessInfo.processInfo.systemUptime,
             windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: pressure)!
     }
 
@@ -98,11 +101,9 @@ final class InkCanvasTests: XCTestCase {
         }
         XCTAssertTrue(canvas.isTracking)
         XCTAssertGreaterThanOrEqual(canvas.liveChunkCount, 2)  // 59 段，每 24 段一个图层
-        XCTAssertFalse(NSEvent.isMouseCoalescingEnabled)  // 书写中关掉事件合并
         canvas.mouseUp(with: harness.mouseEvent(.leftMouseUp, at: points.last!, pressure: 0))
 
         XCTAssertFalse(canvas.isTracking)
-        XCTAssertTrue(NSEvent.isMouseCoalescingEnabled)
         XCTAssertEqual(canvas.liveChunkCount, 0)
         XCTAssertNil(canvas.predictionPath)
         XCTAssertEqual(canvas.drawing.strokes.count, 1)
@@ -117,6 +118,55 @@ final class InkCanvasTests: XCTestCase {
         XCTAssertEqual(harness.changes.first?.0, harness.documentID)
         XCTAssertNotNil(canvas.committedImage)
         XCTAssertEqual(canvas.latency.records.count, points.count)
+        XCTAssertEqual(canvas.latency.report().untrustedEventTimeCount, 0)
+        // 抬笔后测量面板仍然显示最近一次的设备读数
+        XCTAssertEqual(canvas.status.lastSample?.pointer, .mouse)
+    }
+
+    /// 鼠标事件合并：画布在窗口里时关闭（不在每一笔切换，切一次要 4～5 ms），离开窗口后恢复
+    func testMouseCoalescingFollowsWindowMembership() {
+        let initial = NSEvent.isMouseCoalescingEnabled
+        NSEvent.isMouseCoalescingEnabled = true
+        defer { NSEvent.isMouseCoalescingEnabled = initial }
+
+        let harness = CanvasHarness()
+        XCTAssertFalse(NSEvent.isMouseCoalescingEnabled)
+        harness.drawMouseStroke(CanvasHarness.wavePoints(count: 10))
+        XCTAssertFalse(NSEvent.isMouseCoalescingEnabled)  // 抬笔后不恢复，避免每笔都切换
+
+        // 两个画布同时在窗口里：先移走一个，仍保持关闭；都移走后才恢复
+        let second = CanvasHarness()
+        harness.window.contentView = nil
+        XCTAssertFalse(NSEvent.isMouseCoalescingEnabled)
+        second.window.contentView = nil
+        XCTAssertTrue(NSEvent.isMouseCoalescingEnabled)
+    }
+
+    /// 时间戳不可信的事件（自动化注入等）：延迟统计不计入“事件→”各项，笔画时间改用到达时刻
+    func testUntrustedEventTimestampsAreIgnored() throws {
+        let harness = CanvasHarness()
+        let canvas = harness.canvas
+        let points = CanvasHarness.wavePoints(count: 12)
+        // 实测电脑操控注入的事件，时间戳比处理时刻早约 5.7 小时
+        let bogus = ProcessInfo.processInfo.systemUptime - 20_000
+        canvas.mouseDown(with: harness.mouseEvent(.leftMouseDown, at: points[0], timestamp: bogus))
+        for point in points.dropFirst() {
+            canvas.mouseDragged(with: harness.mouseEvent(.leftMouseDragged, at: point, timestamp: bogus))
+        }
+        canvas.mouseUp(with: harness.mouseEvent(.leftMouseUp, at: points.last!, timestamp: bogus))
+
+        let report = canvas.latency.report()
+        XCTAssertEqual(report.untrustedEventTimeCount, points.count)
+        XCTAssertEqual(report.delivery.count, 0)
+        XCTAssertEqual(report.processing.count, points.count)
+        XCTAssertEqual(report.eventRate, 0)
+        XCTAssertTrue(report.text.contains("时间戳不可信"))
+
+        let stroke = try XCTUnwrap(canvas.drawing.strokes.first)
+        // 笔画时间用到达时刻：创建时间接近现在，timeOffset 单调不减
+        XCTAssertLessThan(abs(stroke.path.creationDate.timeIntervalSinceNow), 5)
+        let offsets = stroke.path.map(\.timeOffset)
+        XCTAssertEqual(offsets, offsets.sorted())
     }
 
     /// 单击画出一个点
@@ -137,7 +187,7 @@ final class InkCanvasTests: XCTestCase {
         let probe = harness.tabletEvent(
             .leftMouseDragged, at: CGPoint(x: 50, y: 50), pressure: 0.8, tilt: CGPoint(x: 0.5, y: -0.25))
         XCTAssertTrue(InkEventReader.isTabletEvent(probe))
-        let sample = reader.sample(from: probe, at: .zero)
+        let sample = reader.sample(from: probe, at: .zero, time: probe.timestamp)
         XCTAssertEqual(sample.pressure ?? 0, 0.8, accuracy: 0.01)
         XCTAssertEqual(sample.tilt?.x ?? 0, 0.5, accuracy: 0.01)
         XCTAssertEqual(sample.tilt?.y ?? 0, -0.25, accuracy: 0.01)

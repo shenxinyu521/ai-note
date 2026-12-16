@@ -35,7 +35,7 @@ public final class InkCanvasView: NSView, NSMenuItemValidation {
         public var brush: InkBrush
         public var smoothing: InkSmoothing
         public var predictionEnabled: Bool
-        /// 书写时关掉 AppKit 的鼠标事件合并，否则高回报率的数位板会被合并成每帧一个点
+        /// 画布在窗口里时关掉 AppKit 的鼠标事件合并，否则高回报率的数位板会被合并成每帧一个点
         public var disablesMouseCoalescing: Bool
 
         public init(
@@ -57,7 +57,10 @@ public final class InkCanvasView: NSView, NSMenuItemValidation {
     // MARK: 公开状态
 
     public var configuration: Configuration {
-        didSet { applyInkColor() }
+        didSet {
+            applyInkColor()
+            updateMouseCoalescingOverride()
+        }
     }
     public private(set) var drawing = PKDrawing()
     public private(set) var documentID: UUID?
@@ -95,7 +98,9 @@ public final class InkCanvasView: NSView, NSMenuItemValidation {
     private var activeSamples: [InkSample] = []
     private var activeControls: [InkControlPoint] = []
     private var lastRawSample: InkSample?
-    private var savedMouseCoalescing: Bool?
+    /// 最近一次读到的采样，抬笔后保留，给测量面板显示设备读数
+    private var lastObservedSample: InkSample?
+    private var holdsMouseCoalescingOverride = false
 
     // MARK: 其它
 
@@ -206,6 +211,22 @@ public final class InkCanvasView: NSView, NSMenuItemValidation {
         } else {
             needsLayout = true
         }
+        updateMouseCoalescingOverride()
+    }
+
+    isolated deinit {
+        if holdsMouseCoalescingOverride { InkMouseCoalescing.release() }
+    }
+
+    private func updateMouseCoalescingOverride() {
+        let shouldHold = window != nil && configuration.disablesMouseCoalescing
+        guard shouldHold != holdsMouseCoalescingOverride else { return }
+        holdsMouseCoalescingOverride = shouldHold
+        if shouldHold {
+            InkMouseCoalescing.acquire()
+        } else {
+            InkMouseCoalescing.release()
+        }
     }
 
     public override func resetCursorRects() {
@@ -301,7 +322,7 @@ public final class InkCanvasView: NSView, NSMenuItemValidation {
     public override func mouseUp(with event: NSEvent) {
         guard isTracking else { return }
         let handlerStart = CACurrentMediaTime()
-        var sample = reader.sample(from: event, at: canvasPoint(for: event))
+        var sample = sample(from: event, handlerStart: handlerStart)
         // 数位板抬笔事件的压感是 0，沿用上一个点的压感，否则末端会突然变细
         sample.pressure = lastRawSample?.pressure ?? sample.pressure
         if let last = lastRawSample,
@@ -343,21 +364,24 @@ public final class InkCanvasView: NSView, NSMenuItemValidation {
         canvasPoint(forViewPoint: convert(event.locationInWindow, from: nil))
     }
 
+    /// 读采样点。事件时间戳不可信时（自动化注入的事件等）改用事件到达的时刻，见 `InkEventTiming`。
+    private func sample(from event: NSEvent, handlerStart: TimeInterval) -> InkSample {
+        reader.sample(
+            from: event, at: canvasPoint(for: event),
+            time: InkEventTiming.sampleTime(eventTime: event.timestamp, handlerStart: handlerStart))
+    }
+
     // MARK: 书写
 
     private func beginStroke(with event: NSEvent) {
         let handlerStart = CACurrentMediaTime()
         isTracking = true
-        if configuration.disablesMouseCoalescing {
-            savedMouseCoalescing = NSEvent.isMouseCoalescingEnabled
-            NSEvent.isMouseCoalescingEnabled = false
-        }
         smoother = InkStrokeSmoother(configuration: configuration.smoothing)
         predictor.reset()
         activeSamples.removeAll(keepingCapacity: true)
         activeControls.removeAll(keepingCapacity: true)
         lastRawSample = nil
-        let sample = reader.sample(from: event, at: canvasPoint(for: event))
+        let sample = sample(from: event, handlerStart: handlerStart)
         withoutAnimation {
             appendSample(sample)
             updatePrediction()
@@ -368,7 +392,7 @@ public final class InkCanvasView: NSView, NSMenuItemValidation {
 
     private func continueStroke(with event: NSEvent) {
         let handlerStart = CACurrentMediaTime()
-        let sample = reader.sample(from: event, at: canvasPoint(for: event))
+        let sample = sample(from: event, handlerStart: handlerStart)
         withoutAnimation {
             appendSample(sample)
             updatePrediction()
@@ -378,6 +402,7 @@ public final class InkCanvasView: NSView, NSMenuItemValidation {
 
     private func appendSample(_ raw: InkSample) {
         lastRawSample = raw
+        lastObservedSample = raw
         let smoothed = smoother.smooth(raw)
         let width = configuration.brush.renderedWidth(pressure: smoothed.pressure)
         if let last = activeControls.last {
@@ -505,10 +530,6 @@ public final class InkCanvasView: NSView, NSMenuItemValidation {
 
     private func resetTrackingState() {
         isTracking = false
-        if let saved = savedMouseCoalescing {
-            NSEvent.isMouseCoalescingEnabled = saved
-            savedMouseCoalescing = nil
-        }
         reader.endStroke()
         predictor.reset()
         activeSamples.removeAll(keepingCapacity: true)
@@ -604,7 +625,7 @@ public final class InkCanvasView: NSView, NSMenuItemValidation {
     public var status: InkCanvasStatus {
         InkCanvasStatus(
             latency: latency.report(),
-            lastSample: lastRawSample,
+            lastSample: lastObservedSample,
             proximity: reader.proximity,
             strokeCount: drawing.strokes.count,
             lastStrokePointCount: lastStrokePointCount,
@@ -631,5 +652,30 @@ public final class InkCanvasView: NSView, NSMenuItemValidation {
         CATransaction.setDisableActions(true)
         body()
         CATransaction.commit()
+    }
+}
+
+/// 鼠标事件合并的进程级开关。
+///
+/// 书写时要关掉合并，否则系统会把快速移动的鼠标、数位板事件合并成每帧一个，回报率下降。
+/// `NSEvent.isMouseCoalescingEnabled` 是整个进程共用的，实测每切换一次要在主线程上花 4～5 ms，
+/// 所以不在每一笔落笔、抬笔时切换，而是画布在窗口里时关掉、离开窗口时恢复；多个画布按计数配对。
+@MainActor
+enum InkMouseCoalescing {
+    private static var holders = 0
+    private static var wasEnabled = true
+
+    static func acquire() {
+        if holders == 0 {
+            wasEnabled = NSEvent.isMouseCoalescingEnabled
+            if wasEnabled { NSEvent.isMouseCoalescingEnabled = false }
+        }
+        holders += 1
+    }
+
+    static func release() {
+        guard holders > 0 else { return }
+        holders -= 1
+        if holders == 0, wasEnabled { NSEvent.isMouseCoalescingEnabled = true }
     }
 }

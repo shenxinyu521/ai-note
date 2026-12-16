@@ -34,7 +34,7 @@ public final class InkCanvasController {
             String(
                 format: "抬笔合并：%.2f ms · 整张重画：%.2f ms", status.lastCommitMilliseconds,
                 status.lastFullRenderMilliseconds))
-        lines.append("鼠标事件合并：\(status.isMouseCoalescingEnabled ? "开" : "关（书写中）")")
+        lines.append("鼠标事件合并：\(status.isMouseCoalescingEnabled ? "开" : "关（手写画布在窗口里时关闭）")")
         lines.append(InkSampleDescription.describe(status.lastSample, proximity: status.proximity))
         lines.append("独立 tabletPoint 事件：\(status.standaloneTabletEventCount)")
         lines.append(status.latency.text)
@@ -220,6 +220,10 @@ public struct InkNoteView: View {
                 String(
                     format: "回报率 %.0f Hz · 抬笔合并 %.2f ms · 整张重画 %.2f ms",
                     status.latency.eventRate, status.lastCommitMilliseconds, status.lastFullRenderMilliseconds))
+            if status.latency.untrustedEventTimeCount > 0 {
+                Text("时间戳不可信的事件 \(status.latency.untrustedEventTimeCount) 个，未计入“事件→”各项")
+                    .foregroundStyle(.orange)
+            }
         }
         .font(.caption2.monospacedDigit())
         .padding(8)

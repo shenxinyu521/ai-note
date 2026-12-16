@@ -159,5 +159,32 @@ struct InkAlgorithmTests {
         #expect(abs(report.eventRate - 240) < 1)
         #expect(report.eventToEstimatedPresentation.count == 3)
         #expect(!recorder.hasRecordsAwaitingPresentation)
+        #expect(report.untrustedEventTimeCount == 0)
+    }
+
+    @Test("延迟统计：时间戳不可信的事件只计入“处理→提交”")
+    @MainActor
+    func latencyIgnoresUntrustedEventTimes() {
+        #expect(InkEventTiming.isPlausible(eventTime: 100, handlerStart: 100.004))
+        #expect(InkEventTiming.isPlausible(eventTime: 100.001, handlerStart: 100))  // 时钟误差
+        #expect(!InkEventTiming.isPlausible(eventTime: 100.5, handlerStart: 100))  // 比处理时刻还晚
+        #expect(!InkEventTiming.isPlausible(eventTime: 100, handlerStart: 20_100))  // 另一个时钟
+        #expect(InkEventTiming.sampleTime(eventTime: 100, handlerStart: 20_100) == 20_100)
+        #expect(InkEventTiming.sampleTime(eventTime: 100, handlerStart: 100.004) == 100)
+
+        let recorder = InkLatencyRecorder()
+        for index in 0..<4 {
+            let t = 1000 + Double(index) / 120
+            recorder.record(eventTime: t, handlerStart: t + 0.001, committed: t + 0.002)
+            recorder.record(eventTime: 1, handlerStart: t + 0.0011, committed: t + 0.0031)
+        }
+        let report = recorder.report()
+        #expect(report.untrustedEventTimeCount == 4)
+        #expect(report.delivery.count == 4)
+        #expect(abs(report.delivery.max - 1) < 0.01)
+        #expect(report.processing.count == 8)
+        #expect(abs(report.processing.max - 2) < 0.01)
+        // 回报率只用相邻的可信事件；这里可信事件之间都隔着不可信的，算不出来
+        #expect(report.eventRate == 0)
     }
 }
