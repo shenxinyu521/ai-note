@@ -24,6 +24,7 @@ test-app: project ## 运行 App 单元测试（会编译 App，自有代码警�
 
 lint: ## 检查代码格式
 	swift format lint --strict --recursive --parallel App/NotesApp App/NotesAppTests $(PACKAGE)/Sources $(PACKAGE)/Tests $(PACKAGE)/Package.swift
+	python3 Tools/check_design_tokens.py
 
 format: ## 自动格式化
 	swift format --in-place --recursive --parallel App/NotesApp App/NotesAppTests $(PACKAGE)/Sources $(PACKAGE)/Tests $(PACKAGE)/Package.swift

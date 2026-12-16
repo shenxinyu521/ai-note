@@ -1,4 +1,5 @@
 import NoteCore
+import NoteDesign
 import SwiftUI
 
 struct NoteListView: View {
@@ -81,46 +82,46 @@ private struct NoteRowView: View {
     let snippet: String?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 6) {
+        VStack(alignment: .leading, spacing: NoteSpacing.xs) {
+            HStack(spacing: NoteSpacing.xs) {
                 if note.isPinned, !note.isTrashed {
                     Image(systemName: "pin.fill")
-                        .font(.caption)
-                        .foregroundStyle(.tint)
+                        .font(NoteFont.caption.font)
+                        .foregroundStyle(NoteColor.accent)
                 } else {
                     Image(systemName: note.kind.systemImage)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .font(NoteFont.caption.font)
+                        .foregroundStyle(NoteColor.secondaryText)
                 }
                 Text(displayTitle.isEmpty ? "未命名笔记" : displayTitle)
-                    .font(.headline)
+                    .font(NoteFont.headline.font)
                     .lineLimit(1)
             }
 
             if let snippet, !snippet.isEmpty {
                 Text(snippet)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .font(NoteFont.caption.font)
+                    .foregroundStyle(NoteColor.secondaryText)
                     .lineLimit(2)
             }
 
-            HStack(spacing: 6) {
+            HStack(spacing: NoteSpacing.sm) {
                 Text(note.updatedAt, format: .dateTime.month().day().hour().minute())
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
+                    .font(NoteFont.captionSmall.font)
+                    .foregroundStyle(NoteColor.secondaryText)
                 if let notebookName {
                     Text(notebookName)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
+                        .font(NoteFont.captionSmall.font)
+                        .foregroundStyle(NoteColor.secondaryText)
                 }
                 if !note.tags.isEmpty {
                     Text(note.tags.sorted().prefix(2).map { "#\($0)" }.joined(separator: " "))
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
+                        .font(NoteFont.captionSmall.font)
+                        .foregroundStyle(NoteColor.secondaryText)
                         .lineLimit(1)
                 }
             }
         }
-        .padding(.vertical, 3)
+        .padding(.vertical, NoteSpacing.xxs)
     }
 }

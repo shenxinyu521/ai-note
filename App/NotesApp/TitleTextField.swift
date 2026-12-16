@@ -1,5 +1,6 @@
 import AppKit
 import NoteCore
+import NoteDesign
 import SwiftUI
 
 /// 原生 AppKit 标题输入框：明确区分中文输入法（拼音/五笔/手写）的组合态与选词上屏态。
@@ -26,9 +27,8 @@ struct TitleTextField: NSViewRepresentable {
         field.isBordered = false
         field.drawsBackground = false
         field.focusRingType = .none
-        let baseSize = NSFont.preferredFont(forTextStyle: .largeTitle).pointSize
-        field.font = NSFont.systemFont(ofSize: baseSize, weight: .bold)
-        field.textColor = .labelColor
+        field.font = NoteFont.title.nsFont
+        field.textColor = NoteColor.primaryText.nsColor
         field.usesSingleLineMode = true
         field.lineBreakMode = .byTruncatingTail
         field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
