@@ -89,6 +89,12 @@ final class AppShellModel {
     @ObservationIgnored private var backlinksGeneration: UInt64 = 0
     /// 排队写入失败的次数（退出前据此判断有没有没存上的修改）
     @ObservationIgnored private var failedWriteCount: UInt64 = 0
+    /// 排队的写入失败时调用（`ShellModelRegistry` 用它记下关掉的窗口里没存上的修改）
+    @ObservationIgnored var onWriteFailed: (@MainActor (AppShellModel) -> Void)?
+
+    /// `flushPendingWrites` 报告没存上的内容时用的名字
+    static let unsavedNoteChanges = "笔记的修改"
+    static let unsavedInk = "手写的内容"
 
     init(dependencies: AppDependencies, titleDebounceDuration: Duration = .milliseconds(300)) {
         self.dependencies = dependencies
@@ -419,20 +425,24 @@ final class AppShellModel {
     ///
     /// 正文编辑器的 300 毫秒防抖由调用方先冲刷：让编辑器失去焦点（`window.makeFirstResponder(nil)`），
     /// 它会把变更排进这里的写入队列。见 `ShellModelRegistry.flushAll`。
-    /// - Returns: 写完后仍没存上的内容（给人看的名字），空数组表示全部存上了。
+    /// - Returns: 这次冲刷期间写失败的、冲刷完还留着没写的（标题草稿、手写）内容的名字，空数组表示全部存上了。
+    ///   之前就写失败的不算在内：开着的窗口当时已经提示过，关掉的窗口由 `ShellModelRegistry` 记着。
     func flushPendingWrites() async -> [String] {
         let failuresBefore = failedWriteCount
         // 让已经排进主线程的提交先跑，比如标题框失去焦点时的 onCommit
         await Task.yield()
         flushAllPendingTitles()
-        while let pending = titleDebounceTasks.values.first?.task ?? noteMutationTails.values.first?.task {
-            await pending.value
-        }
-        await inkLibrary.flush()
+        // 等待期间可能又排进新的写入（比如窗口拆掉时编辑器冲刷防抖），一直等到队列空了
+        repeat {
+            while let pending = titleDebounceTasks.values.first?.task ?? noteMutationTails.values.first?.task {
+                await pending.value
+            }
+            await inkLibrary.flush()
+        } while !titleDebounceTasks.isEmpty || !noteMutationTails.isEmpty
 
         var unsaved: [String] = []
-        if failedWriteCount != failuresBefore || !pendingTitleDrafts.isEmpty { unsaved.append("笔记的修改") }
-        if inkLibrary.pendingSaveCount > 0 { unsaved.append("手写") }
+        if failedWriteCount != failuresBefore || !pendingTitleDrafts.isEmpty { unsaved.append(Self.unsavedNoteChanges) }
+        if inkLibrary.pendingSaveCount > 0 { unsaved.append(Self.unsavedInk) }
         return unsaved
     }
 
@@ -611,6 +621,7 @@ final class AppShellModel {
             guard let self else { return }
             if await !self.perform(label, action) {
                 self.failedWriteCount &+= 1
+                self.onWriteFailed?(self)
             }
             if self.noteMutationTails[noteID]?.id == token {
                 self.noteMutationTails[noteID] = nil

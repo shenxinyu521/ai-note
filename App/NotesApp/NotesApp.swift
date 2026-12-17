@@ -29,25 +29,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard !isPreparingToTerminate else { return .terminateCancel }
         isPreparingToTerminate = true
         Task {
-            let unsaved = await library.registry.flushAll(timeout: .seconds(10))
-            let shouldQuit = unsaved.isEmpty || Self.confirmQuitDiscarding(unsaved)
+            let result = await library.registry.flushAll(timeout: Self.quitFlushTimeout)
+            let shouldQuit = result.isClean || Self.confirmQuit(despite: result)
             isPreparingToTerminate = false
             sender.reply(toApplicationShouldTerminate: shouldQuit)
         }
         return .terminateLater
     }
 
-    private static func confirmQuitDiscarding(_ unsaved: [String]) -> Bool {
+    static let quitFlushTimeout: Duration = .seconds(10)
+
+    private static func confirmQuit(despite result: QuitFlushResult) -> Bool {
+        let text = quitConfirmationText(for: result)
         let alert = NSAlert()
         alert.alertStyle = .warning
-        alert.messageText = "有修改还没存上"
-        alert.informativeText =
-            "\(unsaved.joined(separator: "、"))没能存进笔记库。现在退出，这些修改会丢失；"
-            + "不退出的话，它们还在窗口里，可以稍后再试。"
+        alert.messageText = text.title
+        alert.informativeText = text.message
         alert.addButton(withTitle: "不退出")
         let quit = alert.addButton(withTitle: "仍然退出")
         quit.hasDestructiveAction = true
         return alert.runModal() == .alertSecondButtonReturn
+    }
+
+    /// 退出确认弹窗的文字。只写确实成立的：开着的窗口里内容还看得到；关掉的窗口已经不在了；
+    /// 写失败的不会自动重写；等超时的写入还在后台接着写。
+    static func quitConfirmationText(for result: QuitFlushResult) -> (title: String, message: String) {
+        let seconds = quitFlushTimeout.components.seconds
+        let failed = !result.unsavedInOpenWindows.isEmpty || !result.unsavedInClosedWindows.isEmpty
+        var sentences: [String] = []
+        if !result.unsavedInOpenWindows.isEmpty {
+            sentences.append(
+                "\(result.unsavedInOpenWindows.joined(separator: "、"))没能存进笔记库，现在退出就找不回来了；"
+                    + "不退出的话，窗口里还看得到这些内容，可以先另外留一份。")
+        }
+        if !result.unsavedInClosedWindows.isEmpty {
+            sentences.append("\(result.unsavedInClosedWindows.joined(separator: "、"))没能存进笔记库。")
+        }
+        if result.timedOut {
+            sentences.append(
+                failed
+                    ? "另外还有修改等了 \(seconds) 秒没写完，不退出的话会在后台接着写。"
+                    : "等了 \(seconds) 秒，还有修改没写进笔记库。现在退出，它们可能会丢失；"
+                        + "不退出的话，会在后台接着写，过一会儿再退出就行。")
+        }
+        return (failed ? "有修改没能存进笔记库" : "还有修改没写完", sentences.joined())
     }
 }
 
