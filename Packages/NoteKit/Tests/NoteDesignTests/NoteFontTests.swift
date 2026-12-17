@@ -22,6 +22,22 @@ struct NoteFontTests {
         #expect(NoteFont.monospaced.nsFont.pointSize == NoteFont.body.nsFont.pointSize)
     }
 
+    @Test("编辑器字号层级从大到小：标题 1 > 标题 2 > 标题 3 > 正文 > 列表序号 > 代码")
+    func editorSizesFormHierarchy() {
+        let sizes = [NoteFont.heading1, .heading2, .heading3, .editorBody, .listMarker, .editorCode].map(
+            \.nsFont.pointSize)
+        #expect(sizes == sizes.sorted(by: >) && Set(sizes).count == sizes.count, "\(sizes)")
+    }
+
+    @Test("编辑器标题是粗体，正文不是，代码是等宽的")
+    func editorTraits() {
+        for token in [NoteFont.heading1, .heading2, .heading3] {
+            #expect(token.nsFont.fontDescriptor.symbolicTraits.contains(.bold), "\(token)")
+        }
+        #expect(!NoteFont.editorBody.nsFont.fontDescriptor.symbolicTraits.contains(.bold))
+        #expect(NoteFont.editorCode.nsFont.isFixedPitch)
+    }
+
     @Test("标题和加粗正文是粗体，等宽字体是等宽的")
     func traits() {
         #expect(NoteFont.title.nsFont.fontDescriptor.symbolicTraits.contains(.bold))

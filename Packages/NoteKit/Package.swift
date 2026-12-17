@@ -62,7 +62,7 @@ let package = Package(
         ),
         .testTarget(name: "NoteDesignTests", dependencies: ["NoteDesign"]),
         .testTarget(name: "NoteEditorTests", dependencies: ["NoteEditor", "NoteCore", "NoteDesign"]),
-        .testTarget(name: "NoteInkTests", dependencies: ["NoteInk", "NoteCore"]),
+        .testTarget(name: "NoteInkTests", dependencies: ["NoteInk", "NoteCore", "NoteDesign"]),
     ]
 )
 

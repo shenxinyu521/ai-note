@@ -1,5 +1,6 @@
 import AppKit
 import NoteCore
+import NoteDesign
 import PencilKit
 import SwiftUI
 
@@ -92,7 +93,7 @@ public struct InkNoteView: View {
     private var isReady: Bool { loaded?.drawingID == inkRef.drawingID }
 
     public var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: NoteSpacing.md) {
             toolbar
             ZStack(alignment: .topTrailing) {
                 InkCanvasRepresentable(
@@ -107,15 +108,15 @@ public struct InkNoteView: View {
                     }
                 )
                 .aspectRatio(CGFloat(inkRef.width / max(inkRef.height, 1)), contentMode: .fit)
-                .clipShape(RoundedRectangle(cornerRadius: 6))
-                .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(.separator))
+                .clipShape(RoundedRectangle(cornerRadius: NoteRadius.medium))
+                .overlay(RoundedRectangle(cornerRadius: NoteRadius.medium).strokeBorder(NoteColor.separator))
                 .overlay {
                     if let loadError {
                         ContentUnavailableView(
                             "无法打开手写内容", systemImage: "exclamationmark.triangle",
                             description: Text(loadError)
                         )
-                        .background(.background)
+                        .background(NoteColor.contentBackground)
                     } else if !isReady {
                         ProgressView().controlSize(.small)
                     }
@@ -123,7 +124,7 @@ public struct InkNoteView: View {
 
                 if showsMeasurements, let status {
                     measurementPanel(status)
-                        .padding(8)
+                        .padding(NoteSpacing.sm)
                 }
             }
         }
@@ -155,7 +156,7 @@ public struct InkNoteView: View {
     }
 
     private var toolbar: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: NoteSpacing.sm) {
             Group {
                 Button {
                     controller.undo()
@@ -199,18 +200,18 @@ public struct InkNoteView: View {
 
             if let error = library.lastSaveError {
                 Label(error, systemImage: "exclamationmark.triangle")
-                    .font(.caption)
-                    .foregroundStyle(.red)
+                    .font(NoteFont.caption.font)
+                    .foregroundStyle(NoteColor.danger)
             } else if let status {
                 Text("\(status.strokeCount) 笔")
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.secondary)
+                    .font(NoteFont.caption.font.monospacedDigit())
+                    .foregroundStyle(NoteColor.secondaryText)
             }
         }
     }
 
     private func measurementPanel(_ status: InkCanvasStatus) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
+        VStack(alignment: .leading, spacing: NoteSpacing.xxs) {
             Text(InkSampleDescription.describe(status.lastSample, proximity: status.proximity))
             Text("事件→处理　\(status.latency.delivery.formatted)")
             Text("处理→提交　\(status.latency.processing.formatted)")
@@ -222,12 +223,12 @@ public struct InkNoteView: View {
                     status.latency.eventRate, status.lastCommitMilliseconds, status.lastFullRenderMilliseconds))
             if status.latency.untrustedEventTimeCount > 0 {
                 Text("时间戳不可信的事件 \(status.latency.untrustedEventTimeCount) 个，未计入“事件→”各项")
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(NoteColor.warning)
             }
         }
-        .font(.caption2.monospacedDigit())
-        .padding(8)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 6))
+        .font(NoteFont.captionSmall.font.monospacedDigit())
+        .padding(NoteSpacing.sm)
+        .background(NoteMaterial.bar, in: RoundedRectangle(cornerRadius: NoteRadius.medium))
         .allowsHitTesting(false)
     }
 }

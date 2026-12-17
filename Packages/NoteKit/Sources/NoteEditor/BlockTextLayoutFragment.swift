@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import NoteDesign
 
 /// 段落左侧或整行装饰类型，由自定义 `NSTextLayoutFragment` 负责绘制。
 public enum BlockDecoration: Equatable, Sendable {
@@ -13,6 +14,7 @@ public enum BlockDecoration: Equatable, Sendable {
 
 /// TextKit 2 自定义段落布局片段：在段落缩进留白区绘制列表圆点、序号、待办勾选框、引用竖线、提示图标与分隔线。
 /// 装饰不占文本字符，避免退格、光标移动与中文输入法组合态被占位字符干扰。
+/// 颜色和字体取自 `NoteDesign`；圆点半径、勾选框大小、对勾路径这些是图形本身的几何尺寸，留在这里。
 public final class BlockTextLayoutFragment: NSTextLayoutFragment {
     public let decoration: BlockDecoration
 
@@ -84,7 +86,7 @@ public final class BlockTextLayoutFragment: NSTextLayoutFragment {
             width: radius * 2,
             height: radius * 2
         )
-        context.setFillColor(NSColor.secondaryLabelColor.cgColor)
+        context.setFillColor(NoteColor.secondaryText.nsColor.cgColor)
         context.fillEllipse(in: dotRect)
     }
 
@@ -93,8 +95,8 @@ public final class BlockTextLayoutFragment: NSTextLayoutFragment {
         let style = NSMutableParagraphStyle()
         style.alignment = .right
         let attrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.monospacedDigitSystemFont(ofSize: 14, weight: .regular),
-            .foregroundColor: NSColor.secondaryLabelColor,
+            .font: NoteFont.listMarker.nsFont,
+            .foregroundColor: NoteColor.secondaryText.nsColor,
             .paragraphStyle: style,
         ]
         let rect = CGRect(
@@ -116,12 +118,12 @@ public final class BlockTextLayoutFragment: NSTextLayoutFragment {
         )
         let path = CGPath(roundedRect: boxRect, cornerWidth: 3.5, cornerHeight: 3.5, transform: nil)
         if checked {
-            context.setFillColor(NSColor.controlAccentColor.cgColor)
+            context.setFillColor(NoteColor.accentFill.nsColor.cgColor)
             context.addPath(path)
             context.fillPath()
 
-            // 绘制白色对勾
-            context.setStrokeColor(NSColor.white.cgColor)
+            // 填充上的对勾
+            context.setStrokeColor(NoteColor.textOnAccent.nsColor.cgColor)
             context.setLineWidth(1.8)
             context.setLineCap(.round)
             context.setLineJoin(.round)
@@ -131,7 +133,7 @@ public final class BlockTextLayoutFragment: NSTextLayoutFragment {
             context.addLine(to: CGPoint(x: boxRect.maxX - 3.3, y: boxRect.minY + 4.0))
             context.strokePath()
         } else {
-            context.setStrokeColor(NSColor.secondaryLabelColor.cgColor)
+            context.setStrokeColor(NoteColor.secondaryText.nsColor.cgColor)
             context.setLineWidth(1.4)
             context.addPath(path)
             context.strokePath()
@@ -147,7 +149,7 @@ public final class BlockTextLayoutFragment: NSTextLayoutFragment {
             height: height
         )
         let path = CGPath(roundedRect: barRect, cornerWidth: 1.5, cornerHeight: 1.5, transform: nil)
-        context.setFillColor(NSColor.tertiaryLabelColor.cgColor)
+        context.setFillColor(NoteColor.tertiaryText.nsColor.cgColor)
         context.addPath(path)
         context.fillPath()
     }
@@ -155,7 +157,7 @@ public final class BlockTextLayoutFragment: NSTextLayoutFragment {
     private func drawCalloutIcon(_ icon: String, originX: CGFloat, firstLine: CGRect, renderingOriginY: CGFloat) {
         let label = icon as NSString
         let attrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 14)
+            .font: NoteFont.listMarker.nsFont
         ]
         let rect = CGRect(
             x: originX + 5,
@@ -168,7 +170,7 @@ public final class BlockTextLayoutFragment: NSTextLayoutFragment {
 
     private func drawDivider(renderingOrigin: CGPoint, centerY: CGFloat, in context: CGContext) {
         let width = max(layoutFragmentFrame.width, 240)
-        context.setStrokeColor(NSColor.separatorColor.cgColor)
+        context.setStrokeColor(NoteColor.separator.nsColor.cgColor)
         context.setLineWidth(1)
         context.beginPath()
         context.move(to: CGPoint(x: renderingOrigin.x, y: centerY))
