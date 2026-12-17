@@ -52,7 +52,10 @@ let package = Package(
 
         // MARK: 测试
         .testTarget(name: "NoteCoreTests", dependencies: ["NoteCore", "NoteCoreTesting"]),
-        .testTarget(name: "NoteStoreTests", dependencies: ["NoteStore", "NoteCoreTesting"]),
+        .testTarget(
+            name: "NoteStoreTests",
+            dependencies: ["NoteStore", "NoteCore", "NoteCoreTesting", .product(name: "GRDB", package: "GRDB.swift")]
+        ),
         .testTarget(
             name: "NoteSearchTests",
             dependencies: ["NoteSearch", "NoteCore", "NoteStore", .product(name: "GRDB", package: "GRDB.swift")]

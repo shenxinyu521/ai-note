@@ -1,20 +1,30 @@
 import NoteCore
+import NoteStore
 import SwiftUI
 
-/// App 用到的全部服务，在这里统一组装（依赖注入）。负责人：Claude。
+/// App 用到的全部服务，在这里统一组装（依赖注入）。
 ///
 /// 界面代码只通过 `@Environment(\.dependencies)` 拿到 NoteCore 里的协议，
-/// 不知道背后是内存实现还是 GRDB 实现。后端模块完成后，只需要改 `make()`。
+/// 不知道背后是内存实现还是 GRDB 实现。只有 App 层能 import NoteStore。
 struct AppDependencies: Sendable {
     var repository: any NoteRepository
     var search: any SearchService
     var attachments: any AttachmentStore
     var ink: any InkStore
 
-    static func make() async -> AppDependencies {
-        // TODO(G-01)：换成 NoteStore 的 GRDB 实现
-        // TODO(G-02)：换成 NoteSearch 的 FTS5 实现
-        // TODO(G-04)：换成 NoteStore 的附件存储
+    /// 真实的笔记库：沙盒容器里的 `library.sqlite`、`attachments/`、`ink/`（docs/02 第 5 节）。
+    static func live(_ library: NoteLibrary) -> AppDependencies {
+        AppDependencies(
+            repository: library.repository,
+            // TODO(C-12)：换成 NoteSearch 的 FTS5 实现
+            search: InMemorySearchService(repository: library.repository),
+            attachments: library.attachments,
+            ink: library.ink
+        )
+    }
+
+    /// 内存实现 + 示例数据，退出就没了。只给 SwiftUI 预览和测试用，App 运行时不用。
+    static func preview() async -> AppDependencies {
         let repository = await InMemoryRepository.withSampleData()
         return AppDependencies(
             repository: repository,
@@ -23,11 +33,9 @@ struct AppDependencies: Sendable {
             ink: InMemoryInkStore()
         )
     }
-
-    /// SwiftUI 预览用
-    static func preview() async -> AppDependencies { await make() }
 }
 
 extension EnvironmentValues {
     @Entry var dependencies: AppDependencies? = nil
+    @Entry var shellModelRegistry: ShellModelRegistry? = nil
 }

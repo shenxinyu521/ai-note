@@ -87,6 +87,14 @@ final class AppShellModel {
     @ObservationIgnored private var noteMutationTails: [NoteID: (id: UUID, task: Task<Void, Never>)] = [:]
     @ObservationIgnored private var listQueryGeneration: UInt64 = 0
     @ObservationIgnored private var backlinksGeneration: UInt64 = 0
+    /// 排队写入失败的次数（退出前据此判断有没有没存上的修改）
+    @ObservationIgnored private var failedWriteCount: UInt64 = 0
+    /// 排队的写入失败时调用（`ShellModelRegistry` 用它记下关掉的窗口里没存上的修改）
+    @ObservationIgnored var onWriteFailed: (@MainActor (AppShellModel) -> Void)?
+
+    /// `flushPendingWrites` 报告没存上的内容时用的名字
+    static let unsavedNoteChanges = "笔记的修改"
+    static let unsavedInk = "手写的内容"
 
     init(dependencies: AppDependencies, titleDebounceDuration: Duration = .milliseconds(300)) {
         self.dependencies = dependencies
@@ -412,6 +420,32 @@ final class AppShellModel {
         }
     }
 
+    /// 把这个窗口还没写完的全部写完（退出 App、关窗口时调用）：防抖中的标题立刻提交，
+    /// 再等所有排队的写入（正文、标题、置顶、删除、恢复……）和手写保存完成。
+    ///
+    /// 正文编辑器的 300 毫秒防抖由调用方先冲刷：让编辑器失去焦点（`window.makeFirstResponder(nil)`），
+    /// 它会把变更排进这里的写入队列。见 `ShellModelRegistry.flushAll`。
+    /// - Returns: 这次冲刷期间写失败的、冲刷完还留着没写的（标题草稿、手写）内容的名字，空数组表示全部存上了。
+    ///   之前就写失败的不算在内：开着的窗口当时已经提示过，关掉的窗口由 `ShellModelRegistry` 记着。
+    func flushPendingWrites() async -> [String] {
+        let failuresBefore = failedWriteCount
+        // 让已经排进主线程的提交先跑，比如标题框失去焦点时的 onCommit
+        await Task.yield()
+        flushAllPendingTitles()
+        // 等待期间可能又排进新的写入（比如窗口拆掉时编辑器冲刷防抖），一直等到队列空了
+        repeat {
+            while let pending = titleDebounceTasks.values.first?.task ?? noteMutationTails.values.first?.task {
+                await pending.value
+            }
+            await inkLibrary.flush()
+        } while !titleDebounceTasks.isEmpty || !noteMutationTails.isEmpty
+
+        var unsaved: [String] = []
+        if failedWriteCount != failuresBefore || !pendingTitleDrafts.isEmpty { unsaved.append(Self.unsavedNoteChanges) }
+        if inkLibrary.pendingSaveCount > 0 { unsaved.append(Self.unsavedInk) }
+        return unsaved
+    }
+
     func waitForPendingMutations(of noteID: NoteID) async {
         while true {
             if let debounce = titleDebounceTasks[noteID]?.task {
@@ -585,7 +619,10 @@ final class AppShellModel {
         let task = Task { @MainActor [weak self] in
             await previous?.value
             guard let self else { return }
-            await self.perform(label, action)
+            if await !self.perform(label, action) {
+                self.failedWriteCount &+= 1
+                self.onWriteFailed?(self)
+            }
             if self.noteMutationTails[noteID]?.id == token {
                 self.noteMutationTails[noteID] = nil
             }
@@ -594,21 +631,61 @@ final class AppShellModel {
         return task
     }
 
-    private func perform(_ label: String, _ work: () async throws -> Void) async {
+    /// - Returns: 成功时为 true；失败时设置 `errorMessage` 并返回 false。
+    @discardableResult
+    private func perform(_ label: String, _ work: () async throws -> Void) async -> Bool {
         do {
             try await work()
+            return true
         } catch {
             errorMessage = "\(label)失败：\(error.localizedDescription)"
+            return false
         }
     }
 
+    /// 新建笔记放进哪个笔记本：侧栏选中了某个笔记本就放进它，否则放进默认笔记本（见 `DefaultNotebook`）。
     private func resolveTargetNotebookID() async throws -> NotebookID {
         if case .notebook(let id) = activeDestination { return id }
-        if let first = notebooks.first { return first.id }
-        let inbox = Notebook(name: "收件箱", sortKey: SortKey.between(nil, nil))
-        try await dependencies.repository.save(inbox)
-        await loadNotebooks()
-        return inbox.id
+        let resolved = try await DefaultNotebook.resolve(in: dependencies.repository)
+        if resolved.created { await loadNotebooks() }
+        return resolved.id
+    }
+}
+
+/// 默认笔记本。新建笔记时侧栏没选笔记本就放进它；以后恢复笔记时原笔记本已经删了（C-16）、
+/// 快速记录存的新笔记（C-19）也都放进它。规则（C-09 定下）：
+///
+/// 1. 侧栏最上面的顶层笔记本：没有上级的笔记本里，按 `NoteRepository.notebooks()` 的顺序（sortKey 升序）
+///    排第一的那个。
+/// 2. 一个顶层笔记本都没有时（比如第一次启动），在顶层新建“收件箱”，它就是默认笔记本。
+///
+/// 不单独记“默认笔记本是哪个”：用户把别的笔记本拖到最上面，默认笔记本就跟着变；删掉收件箱后，
+/// 下一个顶层笔记本接替它，一个都不剩时再建一个收件箱。
+@MainActor
+enum DefaultNotebook {
+    static let inboxName = "收件箱"
+
+    /// 上一次 `resolve` 还没完成时，下一次等它完成再读笔记本列表，所以同时只会建一个收件箱。
+    private static var tail: Task<Void, Never>?
+
+    /// 规则 1。`notebooks` 按 `NoteRepository.notebooks()` 的顺序。
+    static func pick(from notebooks: [Notebook]) -> Notebook? {
+        notebooks.first { $0.parentID == nil }
+    }
+
+    /// 默认笔记本的 id；没有就按规则 2 新建收件箱。每次都从存储读最新的笔记本列表。
+    /// - Returns: `created` 为 true 表示收件箱是这次新建的，调用方要刷新笔记本列表。
+    static func resolve(in repository: any NoteRepository) async throws -> (id: NotebookID, created: Bool) {
+        let previous = tail
+        let task = Task<(id: NotebookID, created: Bool), Error> {
+            await previous?.value
+            if let existing = pick(from: try await repository.notebooks()) { return (existing.id, false) }
+            let inbox = Notebook(name: inboxName, sortKey: SortKey.between(nil, nil))
+            try await repository.save(inbox)
+            return (inbox.id, true)
+        }
+        tail = Task { _ = try? await task.value }
+        return try await task.value
     }
 }
 
