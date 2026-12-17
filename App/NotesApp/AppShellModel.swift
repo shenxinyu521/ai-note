@@ -193,6 +193,36 @@ final class AppShellModel {
         return build(prefix: nil)
     }
 
+    /// 侧栏要显示的全部内容。篇数先按内存里的笔记算，C-22 合并后改用存储层的篇数接口。
+    var sidebarSnapshot: SidebarSnapshot {
+        func notebookNodes(_ nodes: [NotebookNode]) -> [SidebarSnapshot.Node] {
+            nodes.map { node in
+                let isInbox = node.notebook.parentID == nil && node.notebook.name == DefaultNotebook.inboxName
+                return SidebarSnapshot.Node(
+                    destination: .notebook(node.id),
+                    title: node.notebook.name,
+                    symbol: isInbox ? "tray" : "folder",
+                    count: noteCount(in: node.id),
+                    children: notebookNodes(node.children ?? [])
+                )
+            }
+        }
+        func tagNodes(_ nodes: [TagNode]) -> [SidebarSnapshot.Node] {
+            nodes.map { node in
+                SidebarSnapshot.Node(
+                    destination: .tag(node.id), title: node.name, symbol: nil, count: node.count,
+                    children: tagNodes(node.children ?? []))
+            }
+        }
+        return SidebarSnapshot(
+            allCount: allActiveNotes.count,
+            pinnedCount: pinnedCount,
+            trashCount: trashedNotes.count,
+            notebooks: notebookNodes(notebookTree),
+            tags: tagNodes(tagTree)
+        )
+    }
+
     func displayTitle(for note: Note) -> String {
         pendingTitleDrafts[note.id] ?? note.title
     }

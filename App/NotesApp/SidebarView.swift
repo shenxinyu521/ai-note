@@ -1,63 +1,28 @@
 import NoteCore
+import NoteDesign
 import SwiftUI
 
+/// 侧栏（docs/04 第 2 节）：全部笔记、置顶、笔记本树、标签树、废纸篓。行是 AppKit 的 `NSOutlineView`（`SidebarOutline`）。
 struct SidebarView: View {
     @Bindable var model: AppShellModel
 
     var body: some View {
-        List(selection: $model.selection) {
-            Section {
-                Label("全部笔记", systemImage: "tray.full")
-                    .badge(model.allActiveNotes.count)
-                    .tag(SidebarDestination.all)
-
-                Label("置顶", systemImage: "pin")
-                    .badge(model.pinnedCount)
-                    .tag(SidebarDestination.pinned)
-
-                Label("废纸篓", systemImage: "trash")
-                    .badge(model.trashedNotes.count)
-                    .tag(SidebarDestination.trash)
+        SidebarOutline(
+            snapshot: model.sidebarSnapshot,
+            selection: model.selection,
+            onSelect: { model.selection = $0 },
+            onNewNotebook: { parentID in
+                model.newNotebookParentID = parentID
+                model.isPresentingNewNotebook = true
+            },
+            onNewNote: { notebookID in
+                model.selection = .notebook(notebookID)
+                Task { await model.createNote(kind: .document) }
             }
-
-            Section {
-                OutlineGroup(model.notebookTree, children: \.children) { node in
-                    Label(node.notebook.name, systemImage: "folder")
-                        .badge(model.noteCount(in: node.id))
-                        .tag(SidebarDestination.notebook(node.id))
-                        .contextMenu {
-                            Button("新建子笔记本…") {
-                                model.newNotebookParentID = node.id
-                                model.isPresentingNewNotebook = true
-                            }
-                        }
-                }
-            } header: {
-                HStack {
-                    Text("笔记本")
-                    Spacer()
-                    Button {
-                        model.newNotebookParentID = nil
-                        model.isPresentingNewNotebook = true
-                    } label: {
-                        Image(systemName: "plus")
-                    }
-                    .buttonStyle(.plain)
-                    .help("新建笔记本")
-                }
-            }
-
-            if !model.tagTree.isEmpty {
-                Section("标签") {
-                    OutlineGroup(model.tagTree, children: \.children) { node in
-                        Label(node.name, systemImage: "number")
-                            .badge(node.count)
-                            .tag(SidebarDestination.tag(node.id))
-                    }
-                }
-            }
-        }
-        .listStyle(.sidebar)
-        .navigationSplitViewColumnWidth(min: 180, ideal: 220, max: 300)
+        )
+        .background(NoteColor.sidebarBackground)
+        .navigationSplitViewColumnWidth(min: 190, ideal: 230, max: 300)
+        // 效果图里侧栏上方没有按钮；显示、隐藏侧栏用 ⌃⌘S 或“显示”菜单（docs/04 第 8 节第 6 条）
+        .toolbar(removing: .sidebarToggle)
     }
 }
