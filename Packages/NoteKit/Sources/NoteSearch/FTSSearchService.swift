@@ -110,7 +110,7 @@ public final class FTSSearchService: SearchService, Sendable {
             markedRows.map { ($0["rowid"] as Int64, (title: $0["title"] as String, body: $0["body"] as String)) },
             uniquingKeysWith: { first, _ in first })
 
-        return ranked.compactMap { row in
+        return ranked.compactMap { row -> SearchHit? in
             guard let texts = marked[row["docID"]] else { return nil }
             let noteID: NoteID = row["noteID"]
             let score: Double = row["score"]
