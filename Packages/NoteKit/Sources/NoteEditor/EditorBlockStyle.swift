@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import NoteCore
+import NoteDesign
 
 // MARK: - 自定义属性键
 
@@ -169,7 +170,8 @@ public enum EditorBlockKind: Hashable, Sendable {
 // MARK: - 预缓存样式表（避免加载长文档时重复分配 NSParagraphStyle / NSFont）
 
 /// 编辑器排版样式表：预构建并缓存每种块类型的字体、段落样式与基础属性字典。
-/// 所有颜色均采用语义化动态 `NSColor`，天然适配浅色/深色模式。
+/// 字体和颜色都取自 `NoteDesign`（`NoteFont`、`NoteColor`），颜色是动态的，浅色/深色模式自动切换。
+/// 缩进、段落间距、行高倍数是编辑器的排版尺寸，留在这里（C-13 按 docs/04 第 3.4、3.6 节重定）。
 @MainActor
 public final class EditorStylePalette {
     public static let shared = EditorStylePalette()
@@ -185,16 +187,17 @@ public final class EditorStylePalette {
     private var cachedAttributes: [EditorBlockKind: [NSAttributedString.Key: Any]] = [:]
 
     public init() {
-        bodyFont = NSFont.systemFont(ofSize: 15, weight: .regular)
-        h1Font = NSFont.systemFont(ofSize: 26, weight: .bold)
-        h2Font = NSFont.systemFont(ofSize: 21, weight: .semibold)
-        h3Font = NSFont.systemFont(ofSize: 17, weight: .semibold)
-        codeFont = NSFont.monospacedSystemFont(ofSize: 13.5, weight: .regular)
+        bodyFont = NoteFont.editorBody.nsFont
+        h1Font = NoteFont.heading1.nsFont
+        h2Font = NoteFont.heading2.nsFont
+        h3Font = NoteFont.heading3.nsFont
+        codeFont = NoteFont.editorCode.nsFont
+        // 公式块（M2 前的临时样子）：和正文同字号的衬线斜体
         let serifDescriptor = NSFontDescriptor(fontAttributes: [.family: "Georgia"])
         mathFont =
-            NSFont(descriptor: serifDescriptor.withSymbolicTraits(.italic), size: 15)
-            ?? NSFont.systemFont(ofSize: 15, weight: .regular)
-        listMarkerFont = NSFont.monospacedDigitSystemFont(ofSize: 14, weight: .regular)
+            NSFont(descriptor: serifDescriptor.withSymbolicTraits(.italic), size: bodyFont.pointSize)
+            ?? bodyFont
+        listMarkerFont = NoteFont.listMarker.nsFont
 
         let allKinds: [EditorBlockKind] = [
             .paragraph,
@@ -261,11 +264,11 @@ public final class EditorStylePalette {
         switch kind {
         case .todo(checked: true):
             attrs[.strikethroughStyle] = NSUnderlineStyle.single.rawValue
-            attrs[.strikethroughColor] = NSColor.secondaryLabelColor
+            attrs[.strikethroughColor] = NoteColor.secondaryText.nsColor
         case .code:
-            attrs[.backgroundColor] = NSColor.quaternarySystemFill
+            attrs[.backgroundColor] = NoteColor.codeBackground.nsColor
         case .callout:
-            attrs[.backgroundColor] = NSColor.quaternarySystemFill
+            attrs[.backgroundColor] = NoteColor.blockBackground.nsColor
         default:
             break
         }
@@ -275,9 +278,9 @@ public final class EditorStylePalette {
     private func foregroundColor(for kind: EditorBlockKind) -> NSColor {
         switch kind {
         case .todo(checked: true), .quote, .divider, .file, .ink, .embed, .table:
-            return .secondaryLabelColor
+            return NoteColor.secondaryText.nsColor
         default:
-            return .labelColor
+            return NoteColor.primaryText.nsColor
         }
     }
 

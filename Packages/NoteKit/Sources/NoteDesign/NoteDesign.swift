@@ -38,7 +38,7 @@ public enum NoteSpacing {
 public enum NoteRadius {
     /// 4：小控件、标签。
     public static let small: CGFloat = 4
-    /// 8：卡片、列表里的条目。
+    /// 8：卡片、列表里的条目、编辑器里的图片、手写画布。
     public static let medium: CGFloat = 8
     /// 12：面板、弹出层。
     public static let large: CGFloat = 12

@@ -1,5 +1,6 @@
 import AppKit
 import NoteCore
+import NoteDesign
 import PencilKit
 import QuartzCore
 
@@ -271,18 +272,11 @@ public final class InkCanvasView: NSView, NSMenuItemValidation {
         lastFullRenderMilliseconds = (CACurrentMediaTime() - start) * 1000
     }
 
+    /// 纸的颜色：底色同内容区，格线和点阵用分隔线、第三级文字的颜色。墨水颜色是用户数据，不在这里。
     private func applyAppearanceColors() {
-        var background: CGColor = NSColor.white.cgColor
-        var line: CGColor = NSColor.gray.cgColor
-        var dot: CGColor = NSColor.gray.cgColor
-        effectiveAppearance.performAsCurrentDrawingAppearance {
-            background = NSColor.textBackgroundColor.cgColor
-            line = NSColor.separatorColor.cgColor
-            dot = NSColor.tertiaryLabelColor.cgColor
-        }
-        paperLayer.backgroundColor = background
-        paperLayer.strokeColor = line
-        dotLayer.fillColor = dot
+        paperLayer.backgroundColor = NoteColor.contentBackground.cgColor(in: effectiveAppearance)
+        paperLayer.strokeColor = NoteColor.separator.cgColor(in: effectiveAppearance)
+        dotLayer.fillColor = NoteColor.tertiaryText.cgColor(in: effectiveAppearance)
         applyInkColor()
     }
 
@@ -596,6 +590,9 @@ public final class InkCanvasView: NSView, NSMenuItemValidation {
     var committedImage: CGImage? { renderCache.image }
     var predictionPath: CGPath? { predictionLayer.path }
     var liveInkColor: CGColor? { liveChunks.first?.fillColor ?? predictionLayer.fillColor }
+    var paperColors: (background: CGColor?, line: CGColor?, dot: CGColor?) {
+        (paperLayer.backgroundColor, paperLayer.strokeColor, dotLayer.fillColor)
+    }
 
     // MARK: 延迟测量
 
