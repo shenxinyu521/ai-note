@@ -322,6 +322,72 @@ struct SelectionDrawingTests {
     }
 }
 
+@Suite("列表和模型的选中同步")
+@MainActor
+struct NoteListSelectionSyncTests {
+    private final class Recorder {
+        var changes: [(Set<NoteID>, NoteID?)] = []
+    }
+
+    private func makeTable() -> (NoteTableView, NoteListTable.Coordinator) {
+        let table = NoteTableView(frame: NSRect(x: 0, y: 0, width: 330, height: 2000))
+        table.allowsMultipleSelection = true
+        table.allowsEmptySelection = true
+        table.addTableColumn(NSTableColumn(identifier: NoteCardCellView.identifier))
+        let coordinator = NoteListTable.Coordinator()
+        table.dataSource = coordinator
+        table.delegate = coordinator
+        coordinator.table = table
+        return (table, coordinator)
+    }
+
+    private func list(
+        _ rows: [NoteListRow], selection: Set<NoteID>, primary: NoteID?, recorder: Recorder
+    ) -> NoteListTable {
+        NoteListTable(
+            rows: rows, selection: selection, primary: primary, now: .now,
+            onSelectionChange: { recorder.changes.append(($0, $1)) }, onFocusChange: { _ in },
+            onDeleteKey: {}, onReturnKey: {}, onFindKey: {}, menuItems: { _ in [] })
+    }
+
+    private func cards(_ count: Int) -> [NoteListRow] {
+        let notebook = NotebookID()
+        return (0..<count).map { index in
+            let note = Note(notebookID: notebook, title: "笔记\(index)")
+            return .note(NoteCardContent(note: note, title: note.title, notebookName: nil, snippet: nil, date: .now))
+        }
+    }
+
+    @Test("列表变短后按模型里的笔记 ID 重新选中，不往模型回写选中变化")
+    func shrinkingListDoesNotEchoTrimmedSelection() {
+        let (table, coordinator) = makeTable()
+        let recorder = Recorder()
+        let long = cards(30)
+        let last = long[29].noteID!
+        coordinator.update(from: list(long, selection: [last], primary: last, recorder: recorder))
+        #expect(table.selectedRow == 29)
+
+        let short = Array(long.prefix(2))
+        let first = short[0].noteID!
+        coordinator.update(from: list(short, selection: [first], primary: first, recorder: recorder))
+        #expect(recorder.changes.isEmpty)
+        #expect(table.selectedRowIndexes == IndexSet(integer: 0))
+    }
+
+    @Test("点在分组标题上不改选中")
+    func clickingHeaderKeepsSelection() {
+        let (table, coordinator) = makeTable()
+        let recorder = Recorder()
+        let rows: [NoteListRow] = [.header("今天")] + cards(3)
+        let selected = rows[2].noteID!
+        coordinator.update(from: list(rows, selection: [selected], primary: selected, recorder: recorder))
+        let result = coordinator.tableView(table, selectionIndexesForProposedSelection: IndexSet(integer: 0))
+        #expect(result == IndexSet(integer: 2))
+        let extended = coordinator.tableView(table, selectionIndexesForProposedSelection: IndexSet([0, 1, 2]))
+        #expect(extended == IndexSet([1, 2]))
+    }
+}
+
 @Suite("编辑区版心")
 struct EditorColumnTests {
     @Test("正文最宽 640 居中；编辑区窄于 560 时左右留白从 56 改成 32")

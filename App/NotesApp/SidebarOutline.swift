@@ -42,7 +42,8 @@ struct SidebarOutline: NSViewRepresentable {
         outline.backgroundColor = NoteColor.sidebarBackground.nsColor
         outline.intercellSpacing = .zero
         outline.indentationPerLevel = 0
-        outline.allowsEmptySelection = true
+        // 点空白处、⌘ 点选中行时不取消选中，侧栏高亮和列表显示的范围始终一致
+        outline.allowsEmptySelection = false
         outline.allowsMultipleSelection = false
         outline.floatsGroupRows = false
         outline.focusRingType = .none
@@ -445,6 +446,12 @@ final class SidebarRowView: NSTableRowView {
 
     override var isSelected: Bool {
         didSet { updateCellState() }
+    }
+
+    /// 单元格可能在行视图设好选中之后才放进来（复用别的行的单元格时），放进来时按这一行的状态刷新
+    override func didAddSubview(_ subview: NSView) {
+        super.didAddSubview(subview)
+        if subview is SidebarCellView { updateCellState() }
     }
 
     override var isEmphasized: Bool {

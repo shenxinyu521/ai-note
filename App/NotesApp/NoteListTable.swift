@@ -87,10 +87,9 @@ struct NoteListTable: NSViewRepresentable {
         scrollView.borderType = .noBorder
         scrollView.automaticallyAdjustsContentInsets = false
         scrollView.contentInsets = NSEdgeInsets(top: 0, left: 0, bottom: NoteSpacing.md, right: 0)
-        scrollView.postsFrameChangedNotifications = true
 
         context.coordinator.table = table
-        context.coordinator.observeWidth(of: scrollView)
+        table.onWidthChange = { [weak coordinator = context.coordinator] in coordinator?.widthMayHaveChanged() }
         context.coordinator.update(from: self)
         return scrollView
     }
@@ -110,15 +109,6 @@ struct NoteListTable: NSViewRepresentable {
         private var lastWidth: CGFloat = 0
         private var lastNow = Date.distantPast
         private let measurer = NoteCardMeasurer()
-        private var frameObserver: NSObjectProtocol?
-
-        func observeWidth(of scrollView: NSScrollView) {
-            frameObserver = NotificationCenter.default.addObserver(
-                forName: NSView.frameDidChangeNotification, object: scrollView, queue: .main
-            ) { [weak self] _ in
-                MainActor.assumeIsolated { self?.widthMayHaveChanged() }
-            }
-        }
 
         func update(from parent: NoteListTable) {
             self.parent = parent
@@ -132,6 +122,10 @@ struct NoteListTable: NSViewRepresentable {
             if newRows != rows {
                 let sameIdentity = newRows.map(\.identity) == rows.map(\.identity)
                 let old = rows
+                // 换行期间如果 AppKit 发选中变化通知，那时的行号对不上新数据，不能写回模型；
+                // 换完由下面的 applySelection 按笔记 ID 重新选
+                isApplyingSelection = true
+                defer { isApplyingSelection = false }
                 rows = newRows
                 if sameIdentity {
                     // 同样的笔记、同样的顺序：只刷新内容变了的行，不打断滚动和键盘操作
@@ -150,7 +144,7 @@ struct NoteListTable: NSViewRepresentable {
             applySelection(parent.selection, primary: parent.primary)
         }
 
-        private func widthMayHaveChanged() {
+        func widthMayHaveChanged() {
             guard let table else { return }
             let width = table.bounds.width
             guard abs(width - lastWidth) > 0.5 else { return }
@@ -214,7 +208,10 @@ struct NoteListTable: NSViewRepresentable {
         }
 
         func tableView(_ tableView: NSTableView, selectionIndexesForProposedSelection proposed: IndexSet) -> IndexSet {
-            proposed.filteredIndexSet { rows[safe: $0]?.noteID != nil }
+            let notes = proposed.filteredIndexSet { rows[safe: $0]?.noteID != nil }
+            // 点在分组标题上：不改选中（上下键 AppKit 自己会跳过标题）
+            if notes.isEmpty, !proposed.isEmpty { return tableView.selectedRowIndexes }
+            return notes
         }
 
         // MARK: NSTableViewDataSource / Delegate
@@ -366,6 +363,7 @@ final class NoteCardMeasurer {
 
 /// 列表：记录焦点、处理 ⌫ 和 ↩。
 final class NoteTableView: NSTableView {
+    var onWidthChange: (() -> Void)?
     var onFocusChange: ((Bool) -> Void)?
     var onDeleteKey: (() -> Void)?
     var onReturnKey: (() -> Void)?
@@ -381,6 +379,13 @@ final class NoteTableView: NSTableView {
             return true
         }
         return super.performKeyEquivalent(with: event)
+    }
+
+    /// 宽度变了摘要行数和行高要重算（拖栏宽、窗口变宽窄、滚动条出现或消失）
+    override func setFrameSize(_ newSize: NSSize) {
+        let widthChanged = abs(newSize.width - frame.width) > 0.5
+        super.setFrameSize(newSize)
+        if widthChanged { onWidthChange?() }
     }
 
     override func becomeFirstResponder() -> Bool {
