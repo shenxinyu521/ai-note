@@ -17,7 +17,9 @@ public struct InkColor: Sendable, Hashable {
 
     public static let black = InkColor(red: 0, green: 0, blue: 0)
 
-    public var nsColor: NSColor { NSColor(srgbRed: red, green: green, blue: blue, alpha: alpha) }
+    public var nsColor: NSColor {
+        NSColor(srgbRed: red, green: green, blue: blue, alpha: alpha)  // design-tokens: allow（墨水颜色是用户数据）
+    }
 
     /// 浅色模式下的颜色
     public var cgColor: CGColor { nsColor.cgColor }
@@ -42,7 +44,7 @@ public struct InkBrush: Sendable, Equatable {
 
     public init(
         inkType: PKInk.InkType = .pen,
-        color: InkColor = .black,
+        color: InkColor = .black,  // design-tokens: allow（新笔画的墨水颜色，存进数据）
         width: CGFloat = 3,
         minPressureScale: CGFloat = 0.35,
         maxPressureScale: CGFloat = 1.65

@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import NoteCore
+import NoteDesign
 
 /// 加载文档时的分阶段耗时与 TextKit 2 视口懒布局观测指标。
 public struct EditorLoadMetrics: Equatable, Sendable {
@@ -143,8 +144,8 @@ public final class BlockTextView: NSTextView {
         importsGraphics = false
         usesFindBar = true
         drawsBackground = true
-        backgroundColor = .textBackgroundColor
-        insertionPointColor = .controlAccentColor
+        backgroundColor = NoteColor.contentBackground.nsColor
+        insertionPointColor = NoteColor.accent.nsColor
 
         isAutomaticQuoteSubstitutionEnabled = false
         isAutomaticDashSubstitutionEnabled = false
@@ -903,13 +904,13 @@ public final class BlockTextView: NSTextView {
             }
 
             if attrs[.noteLinkTarget] != nil {
-                storage.addAttribute(.foregroundColor, value: NSColor.controlAccentColor, range: subRange)
+                storage.addAttribute(.foregroundColor, value: NoteColor.accent.nsColor, range: subRange)
             }
 
             let hasInlineStrike = (attrs[.noteInlineStrikethrough] as? Bool) == true
             if case .todo(checked: true) = kind {
                 storage.addAttribute(.strikethroughStyle, value: NSUnderlineStyle.single.rawValue, range: subRange)
-                storage.addAttribute(.strikethroughColor, value: NSColor.secondaryLabelColor, range: subRange)
+                storage.addAttribute(.strikethroughColor, value: NoteColor.secondaryText.nsColor, range: subRange)
             } else if !hasInlineStrike {
                 storage.removeAttribute(.strikethroughStyle, range: subRange)
                 storage.removeAttribute(.strikethroughColor, range: subRange)

@@ -81,7 +81,7 @@ public struct NoteEditorView: NSViewRepresentable {
         scrollView.autohidesScrollers = true
         scrollView.borderType = .noBorder
         scrollView.drawsBackground = true
-        scrollView.backgroundColor = .textBackgroundColor
+        scrollView.backgroundColor = NoteColor.contentBackground.nsColor
 
         let textView = BlockTextView.makeTextKit2View(frame: CGRect(x: 0, y: 0, width: 720, height: 600))
         textView.isEditable = isEditable

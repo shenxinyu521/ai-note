@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import NoteCore
+import NoteDesign
 
 /// 图片块的 TextKit 2 附件模型，通过 `NSTextAttachmentViewProvider` 嵌入原生图片卡片视图。
 public final class NoteImageTextAttachment: NSTextAttachment {
@@ -157,8 +158,8 @@ public final class NoteImageAttachmentView: NSView {
             countStyle: .file
         )
         captionLabel.stringValue = "\(attachment.attachmentRef.fileName) · \(sizeText)"
-        captionLabel.font = NSFont.systemFont(ofSize: 11.5)
-        captionLabel.textColor = .secondaryLabelColor
+        captionLabel.font = NoteFont.subheadline.nsFont
+        captionLabel.textColor = NoteColor.secondaryText.nsColor
         captionLabel.lineBreakMode = .byTruncatingMiddle
         captionLabel.translatesAutoresizingMaskIntoConstraints = false
 
@@ -166,26 +167,24 @@ public final class NoteImageAttachmentView: NSView {
         addSubview(captionLabel)
 
         NSLayoutConstraint.activate([
-            imageView.topAnchor.constraint(equalTo: topAnchor, constant: 4),
-            imageView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4),
-            imageView.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
-            imageView.bottomAnchor.constraint(equalTo: captionLabel.topAnchor, constant: -4),
+            imageView.topAnchor.constraint(equalTo: topAnchor, constant: NoteSpacing.xs),
+            imageView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: NoteSpacing.xs),
+            imageView.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -NoteSpacing.xs),
+            imageView.bottomAnchor.constraint(equalTo: captionLabel.topAnchor, constant: -NoteSpacing.xs),
 
-            captionLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
-            captionLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
-            captionLabel.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -4),
+            captionLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: NoteSpacing.sm),
+            captionLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -NoteSpacing.sm),
+            captionLabel.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -NoteSpacing.xs),
             captionLabel.heightAnchor.constraint(equalToConstant: 18),
         ])
     }
 
     private func applyAppearanceColors() {
-        layer?.cornerRadius = 8
+        layer?.cornerRadius = NoteRadius.medium
         layer?.borderWidth = 1
         layer?.masksToBounds = true
-        effectiveAppearance.performAsCurrentDrawingAppearance {
-            layer?.backgroundColor = NSColor.quaternarySystemFill.cgColor
-            layer?.borderColor = NSColor.separatorColor.cgColor
-        }
+        layer?.backgroundColor = NoteColor.blockBackground.cgColor(in: effectiveAppearance)
+        layer?.borderColor = NoteColor.separator.cgColor(in: effectiveAppearance)
     }
 
     private func loadImageIfNeeded(from attachment: NoteImageTextAttachment) {

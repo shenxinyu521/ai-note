@@ -73,16 +73,18 @@ private func resolve(_ token: NoteColor, in appearance: Appearance) -> RGBA? {
     return result
 }
 
-/// 背景层级：文字要在这些背景上都看得清。卡片背景是半透明的，叠在内容区背景上算。
+/// 背景层级：文字要在这些背景上都看得清。卡片、块、代码的底色是半透明的，叠在内容区背景上算。
 @MainActor
 private func textBackgrounds(in appearance: Appearance) throws -> [(String, RGBA)] {
     let content = try #require(resolve(.contentBackground, in: appearance))
-    let card = try #require(resolve(.cardBackground, in: appearance))
-    return [
+    var backgrounds = [
         ("windowBackground", try #require(resolve(.windowBackground, in: appearance))),
         ("contentBackground", content),
-        ("cardBackground", card.composited(over: content)),
     ]
+    for token in [NoteColor.cardBackground, .blockBackground, .codeBackground] {
+        backgrounds.append((token.rawValue, try #require(resolve(token, in: appearance)).composited(over: content)))
+    }
+    return backgrounds
 }
 
 /// 把实测对比度打到测试输出里：不同系统版本的系统颜色取值不同（比如 macOS 26 和 27），CI 日志里能看到最低系统上的数值。
@@ -91,8 +93,11 @@ private func report(_ appearance: Appearance, _ token: NoteColor, on background:
 }
 
 /// 浅色和深色下取值相同的颜色：`textOnAccent` 两种外观都是白色；
-/// `accent` 跟随用户选的系统强调色，实测两种外观下是同一个值。
-private let sameInBothAppearances: Set<NoteColor> = [.textOnAccent, .accent]
+/// `accent`、`accentFill` 跟随用户选的系统强调色，实测两种外观下是同一个值。
+private let sameInBothAppearances: Set<NoteColor> = [.textOnAccent, .accent, .accentFill]
+
+/// 高亮标记的底色，正文叠在上面。
+private let highlightColors: [NoteColor] = [.highlight, .highlightGreen, .highlightBlue, .highlightPink]
 
 @MainActor
 @Suite("NoteColor 深浅色与对比度")
@@ -135,6 +140,38 @@ struct NoteColorTests {
                 report(appearance, token, on: name, ratio)
                 #expect(ratio >= 3, "\(appearance) 下 \(token) 在 \(name) 上只有 \(ratio)")
             }
+        }
+    }
+
+    /// 高亮是半透明的底色，先叠到内容区背景上再算。
+    @Test("高亮底上的主要文字对比度 ≥ 4.5（WCAG AA）", arguments: Appearance.allCases)
+    func textOnHighlightContrast(appearance: Appearance) throws {
+        let text = try #require(resolve(.primaryText, in: appearance))
+        let content = try #require(resolve(.contentBackground, in: appearance))
+        for token in highlightColors {
+            let background = try #require(resolve(token, in: appearance)).composited(over: content)
+            let ratio = text.contrast(on: background)
+            report(appearance, .primaryText, on: token.rawValue, ratio)
+            #expect(ratio >= 4.5, "\(appearance) 下 primaryText 在 \(token) 上只有 \(ratio)")
+        }
+    }
+
+    // `accentFill`（勾选框的填充）跟随系统强调色，对比度随用户的设置变，这里不测；
+    // 换成固定的赭红以后按 docs/04 第 3.3 节的表补上。
+
+    @Test("cgColor(in:) 按给定的外观解析，和 nsColor 在该外观下的值一样", arguments: NoteColor.allCases)
+    func cgColorResolvesInGivenAppearance(token: NoteColor) throws {
+        for appearance in Appearance.allCases {
+            let expected = try #require(resolve(token, in: appearance))
+            let cgColor = token.cgColor(in: appearance.nsAppearance)
+            let color = try #require(NSColor(cgColor: cgColor)?.usingColorSpace(.sRGB))
+            let actual = RGBA(
+                red: Double(color.redComponent),
+                green: Double(color.greenComponent),
+                blue: Double(color.blueComponent),
+                alpha: Double(color.alphaComponent)
+            )
+            #expect(!actual.differs(from: expected), "\(token) 在 \(appearance) 下是 \(actual)，应为 \(expected)")
         }
     }
 

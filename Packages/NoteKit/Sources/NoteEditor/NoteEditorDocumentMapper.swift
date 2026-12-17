@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import NoteCore
+import NoteDesign
 
 /// 需要跨往返保留的块级扩展元数据（如父块 ID、代码块语言、提示图标及非文本占位块载荷）。
 public struct PreservedBlockMetadata: Equatable, Sendable {
@@ -300,7 +301,7 @@ public enum NoteEditorDocumentMapper {
             }
             if run.marks.contains(.code) {
                 attrs[.noteInlineCode] = true
-                attrs[.backgroundColor] = NSColor.quaternarySystemFill
+                attrs[.backgroundColor] = NoteColor.codeBackground.nsColor
             }
             if run.marks.contains(.underline) {
                 attrs[.underlineStyle] = NSUnderlineStyle.single.rawValue
@@ -313,10 +314,10 @@ public enum NoteEditorDocumentMapper {
                 switch mark {
                 case .highlight(let colorName):
                     attrs[.noteHighlightColor] = colorName
-                    attrs[.backgroundColor] = highlightColor(named: colorName)
+                    attrs[.backgroundColor] = highlightColor(named: colorName).nsColor
                 case .link(let url):
                     attrs[.link] = url
-                    attrs[.foregroundColor] = NSColor.linkColor
+                    attrs[.foregroundColor] = NoteColor.link.nsColor
                 case .noteLink(let targetNoteID, let targetBlockID):
                     attrs[.noteLinkTarget] = EditorNoteLinkCodec.encodeTarget(
                         noteID: targetNoteID,
@@ -325,11 +326,11 @@ public enum NoteEditorDocumentMapper {
                     if let url = EditorNoteLinkCodec.url(for: targetNoteID, blockID: targetBlockID) {
                         attrs[.link] = url
                     }
-                    attrs[.foregroundColor] = NSColor.controlAccentColor
+                    attrs[.foregroundColor] = NoteColor.accent.nsColor
                     attrs[.underlineStyle] = NSUnderlineStyle.single.rawValue
                 case .tag(let name):
                     attrs[.noteTag] = name
-                    attrs[.foregroundColor] = NSColor.controlAccentColor
+                    attrs[.foregroundColor] = NoteColor.accent.nsColor
                 case .bold, .italic, .underline, .strikethrough, .code:
                     break
                 }
@@ -338,13 +339,13 @@ public enum NoteEditorDocumentMapper {
         }
     }
 
-    private static func highlightColor(named name: String) -> NSColor {
+    /// 数据里的高亮颜色名（`Mark.highlight(color:)`，用户数据，原样存回去）对应的界面颜色。认不出来的名字按黄色显示。
+    private static func highlightColor(named name: String) -> NoteColor {
         switch name.lowercased() {
-        case "yellow": NSColor.systemYellow.withAlphaComponent(0.32)
-        case "green": NSColor.systemGreen.withAlphaComponent(0.26)
-        case "blue": NSColor.systemBlue.withAlphaComponent(0.24)
-        case "pink", "red": NSColor.systemPink.withAlphaComponent(0.26)
-        default: NSColor.systemYellow.withAlphaComponent(0.28)
+        case "green": .highlightGreen
+        case "blue": .highlightBlue
+        case "pink", "red": .highlightPink
+        default: .highlight
         }
     }
 
