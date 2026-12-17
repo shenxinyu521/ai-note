@@ -50,210 +50,158 @@ enum RichTextRenderer {
     }
 }
 
+/// 编辑区：保存失败横幅、编辑区工具栏（“格式”“插入图片”“更多”）、笔记内容或“没有选中笔记”（docs/04 第 2 节）。
 struct NoteDetailView: View {
     @Bindable var model: AppShellModel
-
-    var body: some View {
-        if let note = model.selectedNote {
-            NoteEditorPane(model: model, note: note)
-        } else {
-            ContentUnavailableView {
-                Label("未选择笔记", systemImage: "doc.text")
-            } description: {
-                Text("从左侧列表选择一篇笔记，或按下 ⌘N 新建笔记。")
-            } actions: {
-                Button("新建文字笔记") {
-                    Task { await model.createNote(kind: .document) }
-                }
-            }
-        }
-    }
-}
-
-private struct NoteEditorPane: View {
-    @Bindable var model: AppShellModel
-    let note: Note
-
     @State private var editorController = NoteEditorController()
-    @State private var lastLoadMetrics: EditorLoadMetrics?
 
     var body: some View {
         VStack(spacing: 0) {
-            if note.isTrashed {
-                trashBanner(for: note)
+            if let failure = model.saveFailure {
+                SaveFailureBanner(failure: failure, onRetry: { model.retryFailedSaves() }) {
+                    model.saveFailure = nil
+                }
             }
-
-            if note.kind == .document {
-                documentLayout(for: note)
+            if let note = model.selectedNote {
+                NoteEditorPane(model: model, note: note, editorController: editorController)
             } else {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: NoteSpacing.lg) {
-                        headerSection(for: note)
-                        Divider()
-                        nonDocumentContent(for: note)
-                        if !model.selectedBacklinks.isEmpty {
-                            Divider()
-                            backlinksSection
-                        }
-                    }
-                    .padding(NoteSpacing.xl)
-                    .frame(maxWidth: 760, alignment: .leading)
-                    .frame(maxWidth: .infinity, alignment: .center)
-                }
+                NoSelectionView()
             }
         }
-        .onDisappear {
-            editorController.flushPendingChanges()
-        }
-        .environment(
-            \.openURL,
-            OpenURLAction { url in
-                if let targetID = NoteLinkURL.noteID(from: url) {
-                    model.navigateToNote(targetID)
-                    return .handled
-                }
-                return .systemAction
-            }
-        )
-    }
-
-    /// 文字笔记布局：头部固定，主体直接承载自带 `NSScrollView` 的 TextKit 2 编辑器，
-    /// 绝不嵌套在外层 SwiftUI `ScrollView` 中，以保证 5000 段视口懒布局生效。
-    private func documentLayout(for note: Note) -> some View {
-        VStack(spacing: 0) {
-            VStack(alignment: .leading, spacing: NoteSpacing.md) {
-                headerSection(for: note)
-                if !note.isTrashed {
-                    editorToolbar
-                }
-            }
-            .padding(.horizontal, NoteSpacing.xl)
-            .padding(.top, NoteSpacing.lg)
-            .padding(.bottom, NoteSpacing.md)
-            .frame(maxWidth: .infinity, alignment: .leading)
-
-            Divider()
-
-            Group {
-                if model.isLoadingSelectedDetail {
-                    ProgressView()
-                        .controlSize(.small)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else {
-                    NoteEditorView(
-                        noteID: note.id,
-                        blocks: model.selectedBlocks,
-                        isEditable: !note.isTrashed,
-                        attachmentStore: model.dependencies.attachments,
-                        controller: editorController,
-                        onConfirmedChange: { changedNoteID, changeSet, _ in
-                            model.applyBlockChanges(changeSet, to: changedNoteID)
-                        },
-                        onOpenNoteLink: { targetID in
-                            model.navigateToNote(targetID)
-                        },
-                        onLoadMetrics: { metrics in
-                            lastLoadMetrics = metrics
-                        }
-                    )
-                    .onDisappear {
-                        editorController.flushPendingChanges()
-                    }
-                }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-            if !model.selectedBacklinks.isEmpty {
-                Divider()
-                ScrollView {
-                    backlinksSection
-                        .padding(.horizontal, NoteSpacing.xl)
-                        .padding(.vertical, NoteSpacing.md)
-                }
-                .frame(maxHeight: 150)
-                .background(NoteMaterial.bar)
-            }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(NoteColor.contentBackground)
+        .toolbar { detailToolbar }
+        .onChange(of: model.editorCommand) { _, request in
+            if let request { perform(request.command) }
         }
     }
 
-    private var editorToolbar: some View {
-        HStack(spacing: NoteSpacing.xs) {
-            Group {
-                Button("正文") { editorController.setCurrentParagraphKind(.paragraph) }
-                Button("H1") { editorController.setCurrentParagraphKind(.heading(level: 1)) }
-                Button("H2") { editorController.setCurrentParagraphKind(.heading(level: 2)) }
-                Button("H3") { editorController.setCurrentParagraphKind(.heading(level: 3)) }
-                Divider().frame(height: 16)
-                Button {
-                    editorController.setCurrentParagraphKind(.bulletItem)
+    // MARK: 工具栏
+
+    /// 废纸篓里的笔记和手写笔记只留“更多”；没选中笔记时按钮保留但变灰，列表栏的按钮不会跟着跳
+    private var showsFormatting: Bool {
+        guard let note = model.selectedNote else { return true }
+        return note.kind == .document && !note.isTrashed
+    }
+
+    private var canEditDocument: Bool {
+        guard let note = model.selectedNote else { return false }
+        return note.kind == .document && !note.isTrashed && !model.isLoadingSelectedDetail
+    }
+
+    @ToolbarContentBuilder
+    private var detailToolbar: some ToolbarContent {
+        if showsFormatting {
+            ToolbarItemGroup {
+                Menu {
+                    formatMenuItems
                 } label: {
-                    Image(systemName: "list.bullet")
+                    Label("格式", systemImage: "textformat")
                 }
-                .help("无序列表（行首输入 - ）")
+                .disabled(!canEditDocument)
+                .help("格式")
                 Button {
-                    editorController.setCurrentParagraphKind(.numberedItem)
+                    model.send(.insertImage)
                 } label: {
-                    Image(systemName: "list.number")
+                    Label("插入图片", systemImage: "photo")
                 }
-                .help("有序列表（行首输入 1. ）")
-                Button {
-                    editorController.setCurrentParagraphKind(.todo(checked: false))
-                } label: {
-                    Image(systemName: "checklist")
-                }
-                .help("待办（行首输入 [] ）")
-                Divider().frame(height: 16)
-                Button {
-                    Task { await insertSampleImage() }
-                } label: {
-                    Label("插图", systemImage: "photo")
-                }
-                .help("插入示例图片附件（验证 NSTextAttachmentViewProvider）")
-                Button {
-                    editorController.undo()
-                } label: {
-                    Image(systemName: "arrow.uturn.backward")
-                }
-                .help("撤销（⌘Z）")
-                Button {
-                    editorController.redo()
-                } label: {
-                    Image(systemName: "arrow.uturn.forward")
-                }
-                .help("重做（⇧⌘Z）")
+                .disabled(!canEditDocument)
+                .help("插入图片（⇧⌘I）")
             }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-
-            Spacer()
-
-            if let metrics = lastLoadMetrics {
-                Text(
-                    String(
-                        format: "%d 段 · %.1f ms · 视口 %d 片段",
-                        metrics.blockCount,
-                        metrics.totalOpenMs,
-                        metrics.laidOutFragmentCount
-                    )
-                )
-                .font(NoteFont.caption.font.monospacedDigit())
-                .foregroundStyle(NoteColor.secondaryText)
-                .lineLimit(1)
-            }
-
-            Button {
-                Task { await model.createStressTestNote(paragraphCount: 5000) }
+            ToolbarSpacer(.fixed)
+        }
+        ToolbarItem {
+            Menu {
+                NoteActionMenuItems(model: model)
             } label: {
-                Label("5000 段压测", systemImage: "gauge.with.dots.needle.67percent")
+                Label("更多", systemImage: "ellipsis")
             }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-            .help("生成并打开 5000 段落长笔记，实测 TextKit 2 视口懒布局耗时")
+            .disabled(model.selectedNote == nil)
+            .help("更多")
         }
     }
 
-    private func insertSampleImage() async {
-        let targetNoteID = note.id
+    @ViewBuilder
+    private var formatMenuItems: some View {
+        Button("正文") { editorController.setCurrentParagraphKind(.paragraph) }
+        Button("标题 1") { editorController.setCurrentParagraphKind(.heading(level: 1)) }
+        Button("标题 2") { editorController.setCurrentParagraphKind(.heading(level: 2)) }
+        Button("标题 3") { editorController.setCurrentParagraphKind(.heading(level: 3)) }
+        Divider()
+        Button("无序列表") { editorController.setCurrentParagraphKind(.bulletItem) }
+        Button("有序列表") { editorController.setCurrentParagraphKind(.numberedItem) }
+        Button("待办") { editorController.setCurrentParagraphKind(.todo(checked: false)) }
+    }
+
+    // MARK: 菜单和按键交给编辑区的事
+
+    private func perform(_ command: EditorCommand) {
+        switch command {
+        case .focus:
+            if canEditDocument || model.selectedNote?.kind == .document { editorController.focus() }
+        case .find:
+            // ⌘F：编辑区有文字笔记时在笔记里查找，没有时同 ⌥⌘F（docs/04 第 7.2 节）
+            guard model.selectedNote?.kind == .document, !model.isLoadingSelectedDetail else {
+                model.isSearchPresented = true
+                return
+            }
+            editorController.focus()
+            let sender = NSMenuItem()
+            sender.tag = NSTextFinder.Action.showFindInterface.rawValue
+            NSApp.sendAction(#selector(NSResponder.performTextFinderAction(_:)), to: nil, from: sender)
+        case .insertImage:
+            guard canEditDocument, let noteID = model.selectedNoteID else { return }
+            chooseImages(for: noteID)
+        case .insertSampleImage:
+            guard canEditDocument, let noteID = model.selectedNoteID else { return }
+            Task { await insertSampleImage(into: noteID) }
+        }
+    }
+
+    /// 选图片文件插进正文：一次可以选多张，每张单独一块，宽度是原图宽和正文宽里小的那个
+    private func chooseImages(for noteID: NoteID) {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.image]
+        panel.allowsMultipleSelection = true
+        panel.canChooseDirectories = false
+        panel.prompt = "插入"
+        panel.message = "选择要插入的图片"
+        let handler: (NSApplication.ModalResponse) -> Void = { response in
+            guard response == .OK else { return }
+            let urls = panel.urls
+            Task { await insertImages(at: urls, into: noteID) }
+        }
+        if let window = NSApp.keyWindow {
+            panel.beginSheetModal(for: window, completionHandler: handler)
+        } else {
+            panel.begin(completionHandler: handler)
+        }
+    }
+
+    private func insertImages(at urls: [URL], into noteID: NoteID) async {
+        var unreadable: [String] = []
+        for url in urls {
+            guard let image = NSImage(contentsOf: url) else {
+                unreadable.append(url.lastPathComponent)
+                continue
+            }
+            do {
+                let ref = try await model.dependencies.attachments.importFile(at: url)
+                // 导入是异步的：回来时还是同一篇、没进废纸篓才插，防止插错笔记
+                guard model.selectedNoteID == noteID, model.selectedNote?.isTrashed != true else { return }
+                editorController.insertImageBlock(
+                    ref: ref, image: image, width: min(Double(image.size.width), NoteEditorLayout.maxTextWidth))
+            } catch {
+                unreadable.append(url.lastPathComponent)
+            }
+        }
+        if !unreadable.isEmpty {
+            model.errorMessage = "这些图片读不出来，没有插入：\(unreadable.joined(separator: "、"))。笔记里别的内容没受影响。"
+        }
+    }
+
+    /// 调试菜单：插入一张生成的示例图片
+    private func insertSampleImage(into noteID: NoteID) async {
         let size = NSSize(width: 420, height: 200)
         let image = NSImage(size: size)
         image.lockFocus()
@@ -282,108 +230,246 @@ private struct NoteEditorPane: View {
                 fileName: "textkit2-sample-\(Int(Date.now.timeIntervalSince1970)).png",
                 mimeType: "image/png"
             )
-            // 异步导入返回前确认当前选中的仍是同一篇未移入废纸篓的笔记，防止串写
-            guard !Task.isCancelled,
-                model.selectedNoteID == targetNoteID,
-                model.selectedNote?.isTrashed != true
-            else { return }
+            guard model.selectedNoteID == noteID, model.selectedNote?.isTrashed != true else { return }
             editorController.insertImageBlock(ref: ref, image: image, width: 420)
         } catch {
-            guard !Task.isCancelled, model.selectedNoteID == targetNoteID else { return }
-            model.errorMessage = "插入图片失败：\(error.localizedDescription)"
+            model.errorMessage = "示例图片没插进去：\(error.localizedDescription)"
+        }
+    }
+}
+
+/// “更多”菜单和菜单栏“笔记”里共用的操作：对列表里选中的笔记（多选时是全部）
+struct NoteActionMenuItems: View {
+    let model: AppShellModel
+
+    var body: some View {
+        let selected = model.selectedNotes
+        if selected.contains(where: \.isTrashed) {
+            Button("恢复") { Task { await model.restoreSelection() } }
+            Button("永久删除…") { model.requestPermanentDelete(selected.map(\.id)) }
+        } else {
+            Button(model.shouldPin(selected.map(\.id)) ? "置顶" : "取消置顶") {
+                Task { await model.togglePinForSelection() }
+            }
+            Divider()
+            Button("移到废纸篓") { Task { await model.moveSelectionToTrash() } }
+        }
+    }
+}
+
+/// 编辑区的版心（docs/04 第 3.5 节、第 8 节）
+enum NoteEditorLayout {
+    /// 正文最宽
+    static let maxTextWidth: CGFloat = 640
+    /// 编辑区窄于这个宽度时左右留白从 56 改成 32
+    static let compactBelowWidth: CGFloat = 560
+    static let regularPadding: CGFloat = 56
+    static let compactPadding: CGFloat = 32
+
+    static func horizontalPadding(forWidth width: CGFloat) -> CGFloat {
+        width < compactBelowWidth ? compactPadding : regularPadding
+    }
+
+    static func column(forWidth width: CGFloat) -> NoteEditorColumn {
+        NoteEditorColumn(
+            maxTextWidth: maxTextWidth, horizontalPadding: horizontalPadding(forWidth: width),
+            verticalPadding: NoteSpacing.lg)
+    }
+}
+
+private struct NoteEditorPane: View {
+    @Bindable var model: AppShellModel
+    let note: Note
+    let editorController: NoteEditorController
+
+    @State private var width: CGFloat = 700
+    @State private var lastLoadMetrics: EditorLoadMetrics?
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if note.isTrashed {
+                trashBanner
+            }
+            switch note.kind {
+            case .document:
+                documentLayout
+            case .handwriting:
+                handwritingLayout
+            case .whiteboard:
+                whiteboardLayout
+            }
+        }
+        .onGeometryChange(for: CGFloat.self) {
+            $0.size.width
+        } action: {
+            width = $0
+        }
+        .onDisappear {
+            editorController.flushPendingChanges()
+        }
+        .environment(
+            \.openURL,
+            OpenURLAction { url in
+                if let targetID = NoteLinkURL.noteID(from: url) {
+                    model.navigateToNote(targetID)
+                    return .handled
+                }
+                return .systemAction
+            }
+        )
+    }
+
+    private var column: NoteEditorColumn { NoteEditorLayout.column(forWidth: width) }
+
+    /// 头部和正文同宽，都在 640pt 版心里
+    private var header: some View {
+        let leading = column.textLeading(in: width)
+        return NoteHeader(model: model, note: note)
+            .frame(width: max(0, min(NoteEditorLayout.maxTextWidth, width - 2 * leading)), alignment: .leading)
+            .padding(.leading, leading)
+            .padding(.top, NoteSpacing.xxl)
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    /// 文字笔记：头部固定，下面直接放自带 `NSScrollView` 的 TextKit 2 编辑器，
+    /// 不套在 SwiftUI 的 `ScrollView` 里，5000 段的长文档才能只排看得见的部分。
+    private var documentLayout: some View {
+        VStack(spacing: 0) {
+            header
+            Group {
+                if model.isLoadingSelectedDetail {
+                    ProgressView()
+                        .controlSize(.small)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    NoteEditorView(
+                        noteID: note.id,
+                        blocks: model.selectedBlocks,
+                        isEditable: !note.isTrashed,
+                        attachmentStore: model.dependencies.attachments,
+                        controller: editorController,
+                        onConfirmedChange: { changedNoteID, changeSet, _ in
+                            model.applyBlockChanges(changeSet, to: changedNoteID)
+                        },
+                        onOpenNoteLink: { targetID in
+                            model.navigateToNote(targetID)
+                        },
+                        onLoadMetrics: { metrics in
+                            lastLoadMetrics = metrics
+                        },
+                        column: column
+                    )
+                    .onDisappear {
+                        editorController.flushPendingChanges()
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            #if DEBUG
+                .overlay(alignment: .bottomTrailing) { loadMetricsLabel }
+            #endif
+
+            if !model.selectedBacklinks.isEmpty {
+                ScrollView {
+                    backlinksSection
+                        .padding(.horizontal, column.textLeading(in: width))
+                        .padding(.vertical, NoteSpacing.md)
+                }
+                .frame(maxHeight: 150)
+                .background(NoteColor.sidebarBackground)
+            }
         }
     }
 
-    private func trashBanner(for note: Note) -> some View {
-        HStack {
-            Label("此笔记位于废纸篓中，恢复后可继续编辑。", systemImage: "trash")
+    #if DEBUG
+        /// 调试编译里显示打开笔记的耗时（配合调试菜单的“5000 段压测”）
+        @ViewBuilder
+        private var loadMetricsLabel: some View {
+            if let metrics = lastLoadMetrics, model.showsInkDebugTools || metrics.blockCount >= 1000 {
+                Text(
+                    String(
+                        format: "%d 段 · %.1f ms · 视口 %d 片段", metrics.blockCount, metrics.totalOpenMs,
+                        metrics.laidOutFragmentCount)
+                )
+                .font(NoteFont.caption.font.monospacedDigit())
+                .foregroundStyle(NoteColor.secondaryText)
+                .padding(NoteSpacing.sm)
+            }
+        }
+    #endif
+
+    /// 手写笔记：头部不放在版心里，跟着画布左对齐，左右留白 56（窄时 32），下面是整页画布（docs/04 第 5.7 节）
+    private var handwritingLayout: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: NoteSpacing.sm) {
+                NoteHeader(model: model, note: note)
+                    .padding(.horizontal, NoteEditorLayout.horizontalPadding(forWidth: width))
+                    .padding(.top, NoteSpacing.xxl)
+                Group {
+                    if model.isLoadingSelectedDetail {
+                        ProgressView()
+                            .controlSize(.small)
+                            .frame(maxWidth: .infinity, minHeight: 260)
+                    } else if let inkRef = firstInkRef(in: model.selectedBlocks) {
+                        InkNoteView(
+                            inkRef: inkRef, library: model.inkLibrary, isEditable: !note.isTrashed,
+                            showsDebugTools: model.showsInkDebugTools)
+                    } else {
+                        Text("这篇手写笔记里没有画布。")
+                            .font(NoteFont.body.font)
+                            .foregroundStyle(NoteColor.secondaryText)
+                            .frame(maxWidth: .infinity, minHeight: 260)
+                    }
+                }
+                .padding(.horizontal, NoteEditorLayout.horizontalPadding(forWidth: width))
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    /// 白板入口在 M5 之前去掉了，开发版里已经建过的白板笔记显示占位（docs/04 第 5.12 节）
+    private var whiteboardLayout: some View {
+        VStack(spacing: 0) {
+            header
+            VStack(spacing: NoteSpacing.md) {
+                Image(systemName: "rectangle.on.rectangle")
+                    .resizable()
+                    .scaledToFit()
+                    .fontWeight(.ultraLight)
+                    .frame(width: 34, height: 34)
+                    .foregroundStyle(NoteColor.tertiaryText)
+                    .accessibilityHidden(true)
+                Text("白板功能还在做，这篇白板的内容都保存着，之后的版本可以打开。")
+                    .font(NoteFont.body.font)
+                    .foregroundStyle(NoteColor.secondaryText)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 320)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    private var trashBanner: some View {
+        HStack(spacing: NoteSpacing.sm) {
+            Image(systemName: "trash")
+                .foregroundStyle(NoteColor.secondaryText)
+                .accessibilityHidden(true)
+            Text("这篇笔记在废纸篓里，恢复后才能编辑。")
                 .font(NoteFont.callout.font)
+                .foregroundStyle(NoteColor.secondaryText)
             Spacer()
+            Button("永久删除…") { model.requestPermanentDelete([note.id]) }
+                .controlSize(.small)
             Button("恢复") {
-                Task { await model.restore(note.id) }
+                Task { await model.restoreFromList([note.id]) }
             }
-            Button("永久删除…", role: .destructive) {
-                model.pendingPermanentDelete = note
-            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+            .noteFillTint()
         }
         .padding(.horizontal, NoteSpacing.lg)
         .padding(.vertical, NoteSpacing.sm)
-        .background(NoteMaterial.bar)
-    }
-
-    private func headerSection(for note: Note) -> some View {
-        let title = model.displayTitle(for: note)
-        return VStack(alignment: .leading, spacing: NoteSpacing.sm) {
-            if note.isTrashed {
-                Text(title.isEmpty ? "未命名笔记" : title)
-                    .font(NoteFont.title.font)
-            } else {
-                TitleTextField(
-                    noteID: note.id,
-                    title: title,
-                    placeholder: "标题",
-                    onConfirmedChange: { noteID, newTitle in
-                        model.editTitle(of: noteID, to: newTitle)
-                    },
-                    onCommit: { noteID, newTitle in
-                        Task { await model.commitTitle(of: noteID, to: newTitle) }
-                    }
-                )
-                .fixedSize(horizontal: false, vertical: true)
-            }
-
-            HStack(spacing: NoteSpacing.md) {
-                Label(note.kind.displayName, systemImage: note.kind.systemImage)
-                if let notebookName = model.notebookName(for: note.notebookID) {
-                    Label(notebookName, systemImage: "folder")
-                }
-                Text("更新于 \(note.updatedAt.formatted(date: .abbreviated, time: .shortened))")
-            }
-            .font(NoteFont.caption.font)
-            .foregroundStyle(NoteColor.secondaryText)
-
-            if !note.tags.isEmpty {
-                HStack(spacing: NoteSpacing.sm) {
-                    ForEach(note.tags.sorted(), id: \.self) { tag in
-                        Button("#\(tag)") {
-                            model.selection = .tag(tag)
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                    }
-                }
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func nonDocumentContent(for note: Note) -> some View {
-        switch note.kind {
-        case .document:
-            EmptyView()
-        case .handwriting:
-            if model.isLoadingSelectedDetail {
-                ProgressView()
-                    .controlSize(.small)
-                    .frame(maxWidth: .infinity, minHeight: 260)
-            } else if let inkRef = firstInkRef(in: model.selectedBlocks) {
-                InkNoteView(inkRef: inkRef, library: model.inkLibrary, isEditable: !note.isTrashed)
-            } else {
-                ContentUnavailableView(
-                    "没有手写内容",
-                    systemImage: "pencil.tip",
-                    description: Text("这篇手写笔记里没有手写块。")
-                )
-                .frame(minHeight: 260)
-            }
-        case .whiteboard:
-            ContentUnavailableView(
-                "无限白板占位",
-                systemImage: "rectangle.on.rectangle",
-                description: Text("NoteCanvas 白板引擎将在 M5 接入。")
-            )
-            .frame(minHeight: 260)
-        }
+        .background(NoteColor.sidebarBackground)
     }
 
     private func firstInkRef(in blocks: [Block]) -> InkRef? {
@@ -417,6 +503,149 @@ private struct NoteEditorPane: View {
                 .buttonStyle(.plain)
             }
         }
+        .frame(maxWidth: NoteEditorLayout.maxTextWidth, alignment: .leading)
+    }
+}
+
+/// 编辑区头部：日期行（置顶时前面有赭红图钉，后面是笔记本路径）、标题、标签行，下面一条 36pt 的短线。
+private struct NoteHeader: View {
+    let model: AppShellModel
+    let note: Note
+
+    var body: some View {
+        let title = model.displayTitle(for: note)
+        VStack(alignment: .leading, spacing: 0) {
+            dateLine
+                .padding(.bottom, NoteSpacing.sm)
+            if note.isTrashed {
+                Text(title.isEmpty ? "未命名笔记" : title)
+                    .font(NoteFont.title.font)
+                    .foregroundStyle(NoteColor.primaryText)
+                    .lineLimit(1)
+                    .textSelection(.enabled)
+            } else {
+                TitleTextField(
+                    noteID: note.id,
+                    title: title,
+                    placeholder: "标题",
+                    onConfirmedChange: { noteID, newTitle in
+                        model.editTitle(of: noteID, to: newTitle)
+                    },
+                    onCommit: { noteID, newTitle in
+                        Task { await model.commitTitle(of: noteID, to: newTitle) }
+                    }
+                )
+                .fixedSize(horizontal: false, vertical: true)
+            }
+            if !note.tags.isEmpty {
+                tagRow
+                    .padding(.top, NoteSpacing.sm)
+            }
+            Capsule()
+                .fill(NoteColor.separator)
+                .frame(width: 36, height: 2)
+                .padding(.top, NoteSpacing.lg)
+                .accessibilityHidden(true)
+        }
+    }
+
+    private var dateLine: some View {
+        HStack(spacing: NoteSpacing.xs) {
+            if note.isPinned, !note.isTrashed {
+                Image(systemName: "pin.fill")
+                    .font(NoteFont.caption.font)
+                    .foregroundStyle(NoteColor.accent)
+                    .accessibilityLabel("已置顶")
+            }
+            Text(dateText)
+                .font(NoteFont.callout.font)
+                .foregroundStyle(NoteColor.tertiaryText)
+                .lineLimit(1)
+        }
+    }
+
+    /// “12 月 16 日 星期三 · 工作 / 项目 A”；废纸篓里是“12 月 13 日删除 · 原来在 工作 / 项目 A”
+    private var dateText: String {
+        let calendar = Calendar.current
+        let path = model.notebookPath(for: note.notebookID)
+        if note.isTrashed, let deletedAt = note.deletedAt {
+            let parts = calendar.dateComponents([.month, .day], from: deletedAt)
+            let day = "\(parts.month ?? 0) 月 \(parts.day ?? 0) 日删除"
+            return path.isEmpty ? day : "\(day) · 原来在 \(path)"
+        }
+        let parts = calendar.dateComponents([.month, .day, .weekday], from: note.updatedAt)
+        let weekdays = ["星期日", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六"]
+        let weekday = weekdays[((parts.weekday ?? 1) - 1 + 7) % 7]
+        let day = "\(parts.month ?? 0) 月 \(parts.day ?? 0) 日 \(weekday)"
+        return path.isEmpty ? day : "\(day) · \(path)"
+    }
+
+    /// 标签用强调色，点一下到侧栏的这个标签。添加标签在 C-18
+    private var tagRow: some View {
+        HStack(spacing: NoteSpacing.md) {
+            ForEach(note.tags.sorted { $0.localizedStandardCompare($1) == .orderedAscending }, id: \.self) { tag in
+                Button("#\(tag)") { model.selection = .tag(tag) }
+                    .buttonStyle(.plain)
+                    .font(NoteFont.body.font)
+                    .foregroundStyle(NoteColor.accent)
+                    .help("显示标签“\(tag)”下的笔记")
+            }
+        }
+    }
+}
+
+/// 后台保存失败的横幅：`dangerBackground` 底，不打断打字（docs/04 第 5.11 节）
+private struct SaveFailureBanner: View {
+    let failure: SaveFailure
+    let onRetry: () -> Void
+    let onDismiss: () -> Void
+
+    var body: some View {
+        HStack(spacing: NoteSpacing.sm) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(NoteFont.caption.font)
+                .foregroundStyle(NoteColor.danger)
+                .accessibilityHidden(true)
+            Text(failure.message)
+                .font(NoteFont.callout.font)
+                .foregroundStyle(NoteColor.danger)
+                .lineLimit(2)
+                .textSelection(.enabled)
+            Spacer(minLength: NoteSpacing.sm)
+            if failure.canRetry {
+                Button("重试", action: onRetry)
+                    .controlSize(.small)
+            } else {
+                Button("知道了", action: onDismiss)
+                    .controlSize(.small)
+            }
+        }
+        .padding(.horizontal, NoteSpacing.lg)
+        .padding(.vertical, NoteSpacing.sm)
+        .background(NoteColor.dangerBackground)
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(NoteColor.separator).frame(height: 1)
+        }
+        .accessibilityElement(children: .combine)
+    }
+}
+
+/// 编辑区没选中笔记：只有灰色图标和一行字
+private struct NoSelectionView: View {
+    var body: some View {
+        VStack(spacing: NoteSpacing.md) {
+            Image(systemName: "text.page")
+                .resizable()
+                .scaledToFit()
+                .fontWeight(.ultraLight)
+                .frame(width: 34, height: 34)
+                .foregroundStyle(NoteColor.tertiaryText)
+                .accessibilityHidden(true)
+            Text("没有选中笔记")
+                .font(NoteFont.body.font)
+                .foregroundStyle(NoteColor.tertiaryText)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 
