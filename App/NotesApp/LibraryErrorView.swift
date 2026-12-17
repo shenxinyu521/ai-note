@@ -47,6 +47,7 @@ struct LibraryErrorView: View {
                     NSApp.terminate(nil)
                 }
                 .buttonStyle(.borderedProminent)
+                .noteFillTint()
                 .keyboardShortcut(.defaultAction)
             }
             .controlSize(.large)

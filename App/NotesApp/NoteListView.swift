@@ -107,16 +107,16 @@ private struct NoteRowView: View {
 
             HStack(spacing: NoteSpacing.sm) {
                 Text(note.updatedAt, format: .dateTime.month().day().hour().minute())
-                    .font(NoteFont.captionSmall.font)
+                    .font(NoteFont.caption.font)
                     .foregroundStyle(NoteColor.secondaryText)
                 if let notebookName {
                     Text(notebookName)
-                        .font(NoteFont.captionSmall.font)
+                        .font(NoteFont.caption.font)
                         .foregroundStyle(NoteColor.secondaryText)
                 }
                 if !note.tags.isEmpty {
                     Text(note.tags.sorted().prefix(2).map { "#\($0)" }.joined(separator: " "))
-                        .font(NoteFont.captionSmall.font)
+                        .font(NoteFont.caption.font)
                         .foregroundStyle(NoteColor.secondaryText)
                         .lineLimit(1)
                 }

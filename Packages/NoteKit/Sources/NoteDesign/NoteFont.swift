@@ -1,9 +1,9 @@
 import AppKit
 import SwiftUI
 
-/// 字体变量。全部基于系统字体（不带字体文件），中文自动回退到苹方。
+/// 字体变量。全部基于系统字体（不带字体文件，不写死“PingFang SC”），中文自动回退到苹方（docs/04 第 3.4 节）。
 ///
-/// SwiftUI 用 `.font`，AppKit 用 `.nsFont`；两边按同一个系统文字样式取字号，大小和粗细一致。
+/// SwiftUI 用 `.font`，AppKit 用 `.nsFont`；两边字号和粗细一致。中文最小 11pt，系统的 caption（10pt）不再用。
 /// 编辑器里的字体（`heading1`～`heading3`、`editorBody`、`editorCode`、`listMarker`）是固定字号，不跟系统文字样式走。
 /// 临时调整粗细、数字等宽可以在 SwiftUI 版上接修饰，比如 `NoteFont.caption.font.monospacedDigit()`。
 public enum NoteFont: String, CaseIterable, Sendable {
@@ -24,24 +24,35 @@ public enum NoteFont: String, CaseIterable, Sendable {
 
     // MARK: 界面
 
-    /// 标题：笔记标题。大标题字号，粗体。
+    /// 笔记标题：30 中粗（行高 40）。
     case title
+    /// 整页提示的标题：笔记库打不开。20 中粗。
+    case pageTitle
     /// 小标题：区块标题、示例图片上的说明。
     case sectionTitle
-    /// 加粗正文：列表行标题、分组标题。
+    /// 列表卡片标题、空状态标题：14 中粗。
     case headline
-    /// 正文。
+    /// 正文：侧栏行（13）、界面里的说明文字。
     case body
-    /// 提示：横幅、提示条里的说明。
+    /// 提示：横幅、提示条、编辑区日期行、空状态说明（12）。
     case callout
     /// 比正文小一号的文字：反向链接条目的标题、编辑器里图片下面的文件名。
     case subheadline
-    /// 说明文字：摘要、元信息。
+    /// 列表卡片摘要：12.5，行距 3（`snippetLineSpacing`）。
+    case snippet
+    /// 分组标题（侧栏“笔记本”、列表“今天”）：11 中粗，字距 1（`tracking`）。
+    case groupLabel
+    /// 说明文字：元信息、日期、数量（11）。数量用 `.monospacedDigit()`。
     case caption
-    /// 小号说明文字：日期这类最次要的信息。
-    case captionSmall
     /// 等宽：代码、需要对齐的数字。
     case monospaced
+
+    /// 字距。只有分组标题有（docs/04 第 3.4 节）：SwiftUI 用 `.tracking(NoteFont.groupLabel.tracking)`，
+    /// AppKit 用 `.kern` 属性。
+    public var tracking: CGFloat { self == .groupLabel ? 1 : 0 }
+
+    /// 列表卡片摘要的行距。
+    public static let snippetLineSpacing: CGFloat = 3
 
     /// SwiftUI 版。
     public var font: Font {
@@ -52,14 +63,16 @@ public enum NoteFont: String, CaseIterable, Sendable {
         case .editorBody: .system(size: 15, weight: .regular)
         case .editorCode: .system(size: 13.5, weight: .regular, design: .monospaced)
         case .listMarker: .system(size: 14, weight: .regular).monospacedDigit()
-        case .title: .system(.largeTitle, weight: .bold)
+        case .title: .system(size: 30, weight: .semibold)
+        case .pageTitle: .system(size: 20, weight: .semibold)
         case .sectionTitle: .system(.title3, weight: .semibold)
-        case .headline: .headline
+        case .headline: .system(size: 14, weight: .semibold)
         case .body: .body
         case .callout: .callout
         case .subheadline: .subheadline
-        case .caption: .caption
-        case .captionSmall: .caption2
+        case .snippet: .system(size: 12.5, weight: .regular)
+        case .groupLabel: .system(size: 11, weight: .semibold)
+        case .caption: .system(size: 11, weight: .regular)
         case .monospaced: .system(.body, design: .monospaced)
         }
     }
@@ -73,14 +86,16 @@ public enum NoteFont: String, CaseIterable, Sendable {
         case .editorBody: .systemFont(ofSize: 15, weight: .regular)
         case .editorCode: .monospacedSystemFont(ofSize: 13.5, weight: .regular)
         case .listMarker: .monospacedDigitSystemFont(ofSize: 14, weight: .regular)
-        case .title: .systemFont(ofSize: Self.size(of: .largeTitle), weight: .bold)
+        case .title: .systemFont(ofSize: 30, weight: .semibold)
+        case .pageTitle: .systemFont(ofSize: 20, weight: .semibold)
         case .sectionTitle: .systemFont(ofSize: Self.size(of: .title3), weight: .semibold)
-        case .headline: .preferredFont(forTextStyle: .headline)
+        case .headline: .systemFont(ofSize: 14, weight: .semibold)
         case .body: .preferredFont(forTextStyle: .body)
         case .callout: .preferredFont(forTextStyle: .callout)
         case .subheadline: .preferredFont(forTextStyle: .subheadline)
-        case .caption: .preferredFont(forTextStyle: .caption1)
-        case .captionSmall: .preferredFont(forTextStyle: .caption2)
+        case .snippet: .systemFont(ofSize: 12.5, weight: .regular)
+        case .groupLabel: .systemFont(ofSize: 11, weight: .semibold)
+        case .caption: .systemFont(ofSize: 11, weight: .regular)
         case .monospaced: .monospacedSystemFont(ofSize: Self.size(of: .body), weight: .regular)
         }
     }

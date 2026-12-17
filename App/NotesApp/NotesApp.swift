@@ -1,5 +1,6 @@
 import AppKit
 import NoteCore
+import NoteDesign
 import SwiftUI
 
 @main
@@ -93,6 +94,8 @@ private struct LibraryGate: View {
                 LibraryErrorView(error: error)
             }
         }
+        // 固定的赭红强调色：普通按钮的文字、输入框的选中底色和插入点都跟它（docs/04 第 3.2 节）
+        .tint(NoteColor.accent.color)
         .task { await library.open() }
     }
 }
