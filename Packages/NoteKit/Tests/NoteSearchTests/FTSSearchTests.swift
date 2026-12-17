@@ -206,17 +206,24 @@ struct SearchIndexLifecycleTests {
         let book = Notebook(name: "收件箱", sortKey: "V")
         try await repository.save(book)
         let note = Note(notebookID: book.id, title: "草稿")
-        let block = Block(noteID: note.id, sortKey: "V", content: .paragraph("第一版"))
+        var block = Block(noteID: note.id, sortKey: "V", content: .paragraph("第一版"))
         try await repository.create(note, blocks: [block])
-
-        // 不调 search：只靠后台任务写索引
-        var edited = block
-        edited.content = .paragraph("第二版写了离线优先")
-        try await repository.apply(BlockChangeSet(upserts: [edited]), to: note.id)
-        let elapsed = try await waitUntil(timeout: .seconds(1)) {
-            try await repository.indexedNoteIDs(matching: "\"离线优先\"") == [note.id]
+        // 先等后台任务把建好的笔记写进索引，之后的改动只能靠它收到改动通知，不能靠它启动时的那次检查
+        let initial = try await waitUntil(timeout: .seconds(5)) {
+            try await repository.indexedNoteIDs(matching: "\"第一版\"") == [note.id]
         }
-        #expect(elapsed != nil, "改完 1 秒内进索引")
+        try #require(initial != nil)
+
+        // 不调 search：只靠后台任务写索引。连改两次，确认队列空了以后还能接着收到通知
+        for word in ["离线优先", "本地同步"] {
+            try await Task.sleep(for: .milliseconds(300))
+            block.content = .paragraph(RichText("这一版写了\(word)"))
+            try await repository.apply(BlockChangeSet(upserts: [block]), to: note.id)
+            let elapsed = try await waitUntil(timeout: .seconds(1)) {
+                try await repository.indexedNoteIDs(matching: "\"\(word)\"") == [note.id]
+            }
+            #expect(elapsed != nil, "改完 1 秒内进索引：\(word)")
+        }
         #expect(try await repository.pendingIndexCount() == 0)
         withExtendedLifetime(search) {}
     }

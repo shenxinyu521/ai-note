@@ -46,9 +46,11 @@ enum SearchIndexSchema {
                 );
                 CREATE VIRTUAL TABLE search_fts USING fts5(title, body, tokenize = 'note_cjk_ngram');
 
+                -- 不能建成 WITHOUT ROWID 表：GRDB 靠 sqlite3_update_hook 发现改动，这种表的改动它收不到，
+                -- 后台任务就等不到新排进来的笔记。
                 -- 触发器里不用 INSERT OR IGNORE：外层语句是 upsert（ON CONFLICT DO UPDATE）时，SQLite 会用外层的
                 -- 冲突策略覆盖触发器里的，重复的笔记 id 照样报错。所以先查一下在不在。
-                CREATE TABLE search_pending (noteID BLOB PRIMARY KEY NOT NULL) WITHOUT ROWID;
+                CREATE TABLE search_pending (noteID BLOB PRIMARY KEY NOT NULL);
                 CREATE TRIGGER search_pending_note_insert AFTER INSERT ON notes BEGIN
                     INSERT INTO search_pending (noteID) SELECT NEW.id
                     WHERE NOT EXISTS (SELECT 1 FROM search_pending WHERE noteID = NEW.id);
