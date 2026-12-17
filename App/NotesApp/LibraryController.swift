@@ -41,7 +41,7 @@ final class LibraryController {
 
     private nonisolated static func openDefaultLibrary() -> Result<NoteLibrary, NoteLibraryOpenError> {
         do {
-            return .success(try NoteLibrary.open(at: NoteLibrary.defaultDirectory))
+            return .success(try AppDependencies.openLibrary(at: NoteLibrary.defaultDirectory))
         } catch {
             return .failure(error)
         }

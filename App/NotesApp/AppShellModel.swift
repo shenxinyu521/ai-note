@@ -86,6 +86,8 @@ final class AppShellModel {
     @ObservationIgnored private var titleDraftRevisions: [NoteID: UInt64] = [:]
     @ObservationIgnored private var noteMutationTails: [NoteID: (id: UUID, task: Task<Void, Never>)] = [:]
     @ObservationIgnored private var listQueryGeneration: UInt64 = 0
+    /// 搜索词停顿多久后才搜（docs/04 第 5.2 节）
+    @ObservationIgnored var searchDebounce: Duration = .milliseconds(150)
     @ObservationIgnored private var backlinksGeneration: UInt64 = 0
     /// 排队写入失败的次数（退出前据此判断有没有没存上的修改）
     @ObservationIgnored private var failedWriteCount: UInt64 = 0
@@ -259,6 +261,12 @@ final class AppShellModel {
             !Task.isCancelled && listQueryGeneration == generation && scopeTaskKey == expectedKey
         }
 
+        // 搜索词改了先停一下再搜，连续打字时只搜最后一次（改搜索词会取消这个任务重新开始）
+        if !trimmed.isEmpty {
+            try? await Task.sleep(for: searchDebounce)
+            guard isCurrent() else { return }
+        }
+
         for await latest in dependencies.repository.observeNotes(query) {
             guard isCurrent() else { return }
             if trimmed.isEmpty {
@@ -268,11 +276,13 @@ final class AppShellModel {
                     let searchQuery = SearchQuery(trimmed, scope: query.scope, kinds: query.kinds)
                     let hits = try await dependencies.search.search(searchQuery)
                     guard isCurrent() else { return }
+                    // 按结果的顺序排；摘要只用正文的命中，标题命中时卡片上已经有标题了
                     var snippets: [NoteID: String] = [:]
                     var orderedIDs: [NoteID] = []
-                    for hit in hits where snippets[hit.noteID] == nil {
-                        snippets[hit.noteID] = hit.snippet
-                        orderedIDs.append(hit.noteID)
+                    var seen: Set<NoteID> = []
+                    for hit in hits {
+                        if seen.insert(hit.noteID).inserted { orderedIDs.append(hit.noteID) }
+                        if hit.source != .title, snippets[hit.noteID] == nil { snippets[hit.noteID] = hit.snippet }
                     }
                     let byID = Dictionary(uniqueKeysWithValues: latest.map { ($0.id, $0) })
                     applyListResult(notes: orderedIDs.compactMap { byID[$0] }, snippets: snippets, error: nil)

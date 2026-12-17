@@ -113,7 +113,7 @@ struct RealStorageTests {
             let drawingID = UUID()
             var noteID: NoteID?
             do {
-                let library = try NoteLibrary.open(at: directory)
+                let library = try AppDependencies.openLibrary(at: directory)
                 // 防抖设得很长：不冲刷就一定还没写
                 let model = AppShellModel(dependencies: .live(library), titleDebounceDuration: .seconds(60))
                 await model.createNote(kind: .document)
@@ -128,7 +128,7 @@ struct RealStorageTests {
                 #expect(await model.flushPendingWrites().isEmpty)
                 #expect(model.pendingTitleDrafts.isEmpty)
             }
-            let reopened = try NoteLibrary.open(at: directory)
+            let reopened = try AppDependencies.openLibrary(at: directory)
             let id = try #require(noteID)
             let note = try #require(try await reopened.repository.note(id))
             #expect(note.title == "退出前改的标题")
