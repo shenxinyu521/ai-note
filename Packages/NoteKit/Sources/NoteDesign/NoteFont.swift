@@ -78,6 +78,9 @@ public enum NoteFont: String, CaseIterable, Sendable {
     }
 
     /// AppKit 版。
+    ///
+    /// 进程里第一次取字体要在主线程上：刚启动时几个线程同时第一次取系统字体，等宽字体（`editorCode`、`monospaced`）
+    /// 偶尔是坏的（字号 0、没有名字，macOS 27.2 实测）。主线程先取过，后台线程再取没问题。
     public var nsFont: NSFont {
         switch self {
         case .heading1: .systemFont(ofSize: 26, weight: .bold)

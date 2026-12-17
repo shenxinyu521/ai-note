@@ -3,14 +3,22 @@ import CoreText
 import NoteDesign
 import Testing
 
+/// 放在主线程上跑，和 App 里一样在主线程取字体。
+///
+/// 不放主线程时，Swift Testing 把参数化的测试分到多个线程上同时跑，进程刚启动就有好几个线程同时第一次取系统字体。
+/// 这时 `NSFont.monospacedSystemFont` 偶尔返回坏字体（字号 0、没有名字），回退字体名就成了空的
+/// （macOS 27.2，`swift test --filter NoteFontTests` 约 1/7 失败）。
+@MainActor
 @Suite("NoteFont、间距与圆角")
 struct NoteFontTests {
     @Test("每个字体遇到中文都回退到苹方", arguments: NoteFont.allCases)
     func chineseFallsBackToPingFang(token: NoteFont) {
+        let font = token.nsFont
         let text = "中文笔记" as CFString
-        let fallback = CTFontCreateForString(token.nsFont, text, CFRange(location: 0, length: CFStringGetLength(text)))
+        let fallback = CTFontCreateForString(font, text, CFRange(location: 0, length: CFStringGetLength(text)))
         let name = CTFontCopyPostScriptName(fallback) as String
-        #expect(name.contains("PingFang"), "\(token) 的中文回退字体是 \(name)")
+        #expect(
+            name.contains("PingFang"), "\(token)（\(font.fontName) \(font.pointSize)pt）的中文回退字体是“\(name)”")
     }
 
     @Test("字号层级从大到小：标题 > 整页标题 > 小标题 > 卡片标题 > 正文 > 摘要 > 提示 > 说明文字")
