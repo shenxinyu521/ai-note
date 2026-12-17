@@ -33,18 +33,33 @@ private struct AppShellView: View {
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
     @State private var newNotebookName: String = ""
 
+    /// “永久删除“周会纪要”？”或“永久删除这 3 篇笔记？”（docs/04 第 5.7 节：写明篇数和不能撤销）
+    private var permanentDeleteTitle: String {
+        let notes = model.pendingPermanentDelete
+        if notes.count == 1, let note = notes.first {
+            return "永久删除“\(note.title.isEmpty ? "未命名笔记" : note.title)”？"
+        }
+        return "永久删除这 \(notes.count) 篇笔记？"
+    }
+
     var body: some View {
         NavigationSplitView(columnVisibility: $columnVisibility) {
             SidebarView(model: model)
+                // 栏宽写在这里：写在各栏自己的 body 里时侧栏的宽度不生效（实机看到侧栏只有 145pt）
+                .navigationSplitViewColumnWidth(min: 190, ideal: 230, max: 300)
         } content: {
             NoteListView(model: model)
+                .navigationSplitViewColumnWidth(min: 250, ideal: 330, max: 420)
         } detail: {
             NoteDetailView(model: model)
+                .navigationSplitViewColumnWidth(min: 420, ideal: 700)
         }
-        .searchable(text: $model.searchText, isPresented: $model.isSearchPresented, prompt: "搜索笔记")
-        .toolbar { shellToolbar }
+        .searchable(text: $model.searchText, isPresented: $model.isSearchPresented, placement: .toolbar, prompt: "搜索")
         .focusedSceneValue(\.shellModel, model)
-        .task { await model.loadNotebooks() }
+        .task {
+            await model.prepareFirstLaunchIfNeeded()
+            await model.loadNotebooks()
+        }
         .task { await model.observeAllActive() }
         .task { await model.observeTrash() }
         .task(id: model.scopeTaskKey) { await model.observeCurrentList() }
@@ -65,19 +80,19 @@ private struct AppShellView: View {
             }
         }
         .alert(
-            "永久删除笔记？",
+            permanentDeleteTitle,
             isPresented: Binding(
-                get: { model.pendingPermanentDelete != nil },
-                set: { if !$0 { model.pendingPermanentDelete = nil } }
-            ),
-            presenting: model.pendingPermanentDelete
-        ) { note in
+                get: { !model.pendingPermanentDelete.isEmpty },
+                set: { if !$0 { model.pendingPermanentDelete = [] } }
+            )
+        ) {
             Button("取消", role: .cancel) {}
-            Button("永久删除", role: .destructive) {
-                Task { await model.deletePermanently(note.id) }
+            // 点按钮时弹窗先关掉（isPresented 的 set 会清空待删列表），所以要删的笔记在弹窗显示时就记下
+            Button("永久删除", role: .destructive) { [targets = model.pendingPermanentDelete] in
+                Task { await model.deletePermanentlyFromList(targets.map(\.id)) }
             }
-        } message: { note in
-            Text("“\(note.title.isEmpty ? "未命名笔记" : note.title)”将被永久删除，且无法恢复。")
+        } message: {
+            Text("删除后不能撤销。")
         }
         .alert(
             "操作失败",
@@ -89,74 +104,6 @@ private struct AppShellView: View {
             Button("好", role: .cancel) {}
         } message: {
             Text(model.errorMessage ?? "")
-        }
-    }
-
-    @ToolbarContentBuilder
-    private var shellToolbar: some ToolbarContent {
-        ToolbarItemGroup(placement: .primaryAction) {
-            Menu {
-                Button("新建文字笔记", systemImage: NoteKind.document.systemImage) {
-                    Task { await model.createNote(kind: .document) }
-                }
-                Button("新建手写笔记", systemImage: NoteKind.handwriting.systemImage) {
-                    Task { await model.createNote(kind: .handwriting) }
-                }
-                Button("新建白板", systemImage: NoteKind.whiteboard.systemImage) {
-                    Task { await model.createNote(kind: .whiteboard) }
-                }
-            } label: {
-                Label("新建笔记", systemImage: "square.and.pencil")
-            } primaryAction: {
-                Task { await model.createNote(kind: .document) }
-            }
-            .help("新建文字笔记（⌘N）")
-
-            Menu {
-                Section("排序") {
-                    Picker("排序", selection: $model.sort) {
-                        Text("按更新时间").tag(NoteQuery.Sort.updatedDescending)
-                        Text("按创建时间").tag(NoteQuery.Sort.createdDescending)
-                        Text("按标题").tag(NoteQuery.Sort.titleAscending)
-                    }
-                }
-                Section("类型筛选") {
-                    Picker("类型筛选", selection: $model.kindFilter) {
-                        Text("全部类型").tag(NoteKind?.none)
-                        ForEach(NoteKind.allCases, id: \.self) { kind in
-                            Text(kind.displayName).tag(NoteKind?.some(kind))
-                        }
-                    }
-                }
-            } label: {
-                Label("排序与筛选", systemImage: "line.3.horizontal.decrease.circle")
-            }
-            .help("排序与筛选")
-
-            if let note = model.selectedNote {
-                if note.isTrashed {
-                    Button {
-                        Task { await model.restore(note.id) }
-                    } label: {
-                        Label("恢复", systemImage: "arrow.uturn.backward")
-                    }
-                    .help("从废纸篓恢复（⇧⌘R）")
-                } else {
-                    Button {
-                        Task { await model.togglePin(note.id) }
-                    } label: {
-                        Label(note.isPinned ? "取消置顶" : "置顶", systemImage: note.isPinned ? "pin.slash" : "pin")
-                    }
-                    .help(note.isPinned ? "取消置顶（⇧⌘P）" : "置顶（⇧⌘P）")
-
-                    Button(role: .destructive) {
-                        Task { await model.moveToTrash(note.id) }
-                    } label: {
-                        Label("移至废纸篓", systemImage: "trash")
-                    }
-                    .help("移至废纸篓（⇧⌘⌫）")
-                }
-            }
         }
     }
 }

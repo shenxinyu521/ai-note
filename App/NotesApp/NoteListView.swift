@@ -1,127 +1,188 @@
+import AppKit
 import NoteCore
 import NoteDesign
 import SwiftUI
 
+/// 笔记列表栏：卡片列表（`NoteListTable`）、空状态、栏上方的“排序”“新建”和标题（docs/04 第 2 节）。
 struct NoteListView: View {
     @Bindable var model: AppShellModel
 
     var body: some View {
-        Group {
-            if model.notes.isEmpty {
-                emptyState
-            } else {
-                List(selection: $model.selectedNoteID) {
-                    ForEach(model.notes) { note in
-                        NoteRowView(
-                            note: note,
-                            displayTitle: model.displayTitle(for: note),
-                            notebookName: model.notebookName(for: note.notebookID),
-                            snippet: model.searchSnippets[note.id]
-                        )
-                        .tag(note.id)
-                        .contextMenu { noteContextMenu(note) }
+        // 每分钟刷新一次“18 分钟前”这类时间
+        TimelineView(.everyMinute) { context in
+            NoteListTable(
+                rows: model.listRows(now: context.date),
+                selection: model.selectedNoteIDs,
+                primary: model.selectedNoteID,
+                now: context.date,
+                onSelectionChange: { ids, primary in model.selectNotes(ids, primary: primary) },
+                onFocusChange: { focused in
+                    if model.isListFocused != focused { model.isListFocused = focused }
+                },
+                onDeleteKey: {
+                    guard model.activeDestination != .trash else { return }
+                    Task { await model.moveSelectionToTrash() }
+                },
+                onReturnKey: { model.send(.focus) },
+                onFindKey: { model.send(.find) },
+                menuItems: contextMenuItems
+            )
+        }
+        .overlay {
+            if model.notes.isEmpty { emptyState }
+        }
+        .background(NoteColor.listBackground)
+        .navigationTitle(listTitle)
+        .navigationSubtitle(listSubtitle)
+        .toolbar { listToolbar }
+    }
+
+    private var trimmedSearch: String {
+        model.searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var listTitle: String {
+        trimmedSearch.isEmpty ? model.navigationTitle : "搜索“\(trimmedSearch)”"
+    }
+
+    private var listSubtitle: String {
+        trimmedSearch.isEmpty ? "\(model.notes.count) 篇" : "找到 \(model.notes.count) 篇"
+    }
+
+    // MARK: 工具栏
+
+    @ToolbarContentBuilder
+    private var listToolbar: some ToolbarContent {
+        ToolbarItemGroup(placement: .primaryAction) {
+            Menu {
+                Picker("排序方式", selection: $model.sort) {
+                    ForEach(NoteSortOption.allCases) { option in
+                        Text(option.title).tag(option.sort)
                     }
                 }
-                .listStyle(.inset)
+                .pickerStyle(.inline)
+            } label: {
+                Label("排序", systemImage: "arrow.up.arrow.down")
             }
+            .help("排序方式")
+
+            Menu {
+                Button("文字笔记", systemImage: NoteKind.document.systemImage) {
+                    Task { await model.createNote(kind: .document) }
+                }
+                Button("手写笔记", systemImage: NoteKind.handwriting.systemImage) {
+                    Task { await model.createNote(kind: .handwriting) }
+                }
+            } label: {
+                Label("新建", systemImage: "square.and.pencil")
+            } primaryAction: {
+                Task { await model.createNote(kind: .document) }
+            }
+            .help("新建文字笔记（⌘N）")
         }
-        .navigationTitle(model.navigationTitle)
-        .navigationSubtitle("\(model.notes.count) 篇笔记")
-        .navigationSplitViewColumnWidth(min: 220, ideal: 280, max: 400)
     }
+
+    // MARK: 右键菜单
+
+    private func contextMenuItems(for ids: [NoteID]) -> [NSMenuItem] {
+        if model.activeDestination == .trash {
+            return [
+                ClosureMenuItem(title: "恢复") { Task { await model.restoreFromList(ids) } },
+                ClosureMenuItem(title: "永久删除…") { model.requestPermanentDelete(ids) },
+            ]
+        }
+        let pin = model.shouldPin(ids)
+        return [
+            ClosureMenuItem(title: pin ? "置顶" : "取消置顶") { Task { await model.togglePin(ids) } },
+            .separator(),
+            ClosureMenuItem(title: "移到废纸篓") { Task { await model.moveToTrashFromList(ids) } },
+        ]
+    }
+
+    // MARK: 空状态（docs/04 第 5.8 节）
 
     @ViewBuilder
     private var emptyState: some View {
-        if !model.searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            ContentUnavailableView.search(text: model.searchText)
-        } else if model.activeDestination == .trash {
-            ContentUnavailableView(
-                "废纸篓为空",
-                systemImage: "trash",
-                description: Text("删除的笔记会在这里保留 30 天。")
-            )
+        if !trimmedSearch.isEmpty {
+            ListEmptyState(
+                symbol: "magnifyingglass", title: "没有找到“\(trimmedSearch)”", message: "换个说法试试。")
         } else {
-            ContentUnavailableView {
-                Label("暂无笔记", systemImage: "note.text")
-            } description: {
-                Text("按下 ⌘N 新建一篇文字笔记。")
-            } actions: {
-                Button("新建笔记") {
-                    Task { await model.createNote(kind: .document) }
-                }
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func noteContextMenu(_ note: Note) -> some View {
-        if note.isTrashed {
-            Button("恢复笔记") {
-                Task { await model.restore(note.id) }
-            }
-            Divider()
-            Button("永久删除…", role: .destructive) {
-                model.pendingPermanentDelete = note
-            }
-        } else {
-            Button(note.isPinned ? "取消置顶" : "置顶") {
-                Task { await model.togglePin(note.id) }
-            }
-            Divider()
-            Button("移至废纸篓", role: .destructive) {
-                Task { await model.moveToTrash(note.id) }
+            switch model.activeDestination {
+            case .trash:
+                ListEmptyState(symbol: "trash", title: "废纸篓是空的", message: "删除的笔记会放在这里，恢复后可以接着编辑。")
+            case .pinned:
+                ListEmptyState(
+                    symbol: "pin", title: "没有置顶的笔记", message: "在笔记上右键选“置顶”，或者按 ⌥⌘P。")
+            default:
+                ListEmptyState(
+                    symbol: "square.and.pencil", title: "还没有笔记", message: "按 ⌘N 新建一篇。",
+                    action: ("新建笔记", { Task { await model.createNote(kind: .document) } }))
             }
         }
     }
 }
 
-private struct NoteRowView: View {
-    let note: Note
-    let displayTitle: String
-    let notebookName: String?
-    let snippet: String?
+/// 排序菜单里的选项
+enum NoteSortOption: CaseIterable, Identifiable {
+    case updated, created, title
+
+    var id: Self { self }
+
+    var sort: NoteQuery.Sort {
+        switch self {
+        case .updated: .updatedDescending
+        case .created: .createdDescending
+        case .title: .titleAscending
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .updated: "修改时间"
+        case .created: "创建时间"
+        case .title: "标题"
+        }
+    }
+}
+
+/// 列表栏正中的空状态：56pt 的 `accentBackground` 圆底配 `accent` 图标、14pt 中粗标题、12pt 说明、小号突出按钮。
+struct ListEmptyState: View {
+    let symbol: String
+    let title: String
+    let message: String
+    var action: (title: String, run: () -> Void)?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: NoteSpacing.xs) {
-            HStack(spacing: NoteSpacing.xs) {
-                if note.isPinned, !note.isTrashed {
-                    Image(systemName: "pin.fill")
-                        .font(NoteFont.caption.font)
-                        .foregroundStyle(NoteColor.accent)
-                } else {
-                    Image(systemName: note.kind.systemImage)
-                        .font(NoteFont.caption.font)
-                        .foregroundStyle(NoteColor.secondaryText)
-                }
-                Text(displayTitle.isEmpty ? "未命名笔记" : displayTitle)
-                    .font(NoteFont.headline.font)
-                    .lineLimit(1)
-            }
-
-            if let snippet, !snippet.isEmpty {
-                Text(snippet)
-                    .font(NoteFont.caption.font)
-                    .foregroundStyle(NoteColor.secondaryText)
-                    .lineLimit(2)
-            }
-
-            HStack(spacing: NoteSpacing.sm) {
-                Text(note.updatedAt, format: .dateTime.month().day().hour().minute())
-                    .font(NoteFont.caption.font)
-                    .foregroundStyle(NoteColor.secondaryText)
-                if let notebookName {
-                    Text(notebookName)
-                        .font(NoteFont.caption.font)
-                        .foregroundStyle(NoteColor.secondaryText)
-                }
-                if !note.tags.isEmpty {
-                    Text(note.tags.sorted().prefix(2).map { "#\($0)" }.joined(separator: " "))
-                        .font(NoteFont.caption.font)
-                        .foregroundStyle(NoteColor.secondaryText)
-                        .lineLimit(1)
-                }
+        VStack(spacing: NoteSpacing.sm) {
+            Image(systemName: symbol)
+                .resizable()
+                .scaledToFit()
+                .fontWeight(.light)
+                .frame(width: 24, height: 24)
+                .foregroundStyle(NoteColor.accent)
+                .frame(width: 56, height: 56)
+                .background(Circle().fill(NoteColor.accentBackground))
+                .padding(.bottom, NoteSpacing.xs)
+                .accessibilityHidden(true)
+            Text(title)
+                .font(NoteFont.headline.font)
+                .foregroundStyle(NoteColor.primaryText)
+                .multilineTextAlignment(.center)
+            Text(message)
+                .font(NoteFont.callout.font)
+                .foregroundStyle(NoteColor.secondaryText)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 230)
+            if let action {
+                Button(action.title, action: action.run)
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .noteFillTint()
+                    .padding(.top, NoteSpacing.xs)
             }
         }
-        .padding(.vertical, NoteSpacing.xxs)
+        .padding(NoteSpacing.xl)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .accessibilityElement(children: .contain)
     }
 }
