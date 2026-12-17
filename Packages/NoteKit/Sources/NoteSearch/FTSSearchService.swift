@@ -98,7 +98,11 @@ public final class FTSSearchService: SearchService, Sendable {
 
         let start = String(SearchHighlightMarker.start)
         let end = String(SearchHighlightMarker.end)
-        let docIDs = ranked.map { $0["docID"] as Int64 }
+        var docIDs: [Int64] = []
+        for row in ranked {
+            let docID: Int64 = row["docID"]
+            docIDs.append(docID)
+        }
         let markedRows = try SQLRequest<Row>(
             literal: """
                 SELECT rowid, highlight(search_fts, 0, \(start), \(end)) AS title,
@@ -106,26 +110,39 @@ public final class FTSSearchService: SearchService, Sendable {
                 FROM search_fts WHERE search_fts MATCH \(match) AND rowid IN \(docIDs)
                 """
         ).fetchAll(db)
-        let marked = Dictionary(
-            markedRows.map { ($0["rowid"] as Int64, (title: $0["title"] as String, body: $0["body"] as String)) },
-            uniquingKeysWith: { first, _ in first })
+        // 类型都写明：CI 上较旧的编译器推断不出 Row 下标的类型
+        var marked: [Int64: (title: String, body: String)] = [:]
+        for row in markedRows {
+            let rowID: Int64 = row["rowid"]
+            let title: String = row["title"]
+            let body: String = row["body"]
+            marked[rowID] = (title, body)
+        }
 
-        return ranked.compactMap { row -> SearchHit? in
-            guard let texts = marked[row["docID"]] else { return nil }
+        var hits: [SearchHit] = []
+        for row in ranked {
+            let docID: Int64 = row["docID"]
+            guard let texts = marked[docID] else { continue }
             let noteID: NoteID = row["noteID"]
             let score: Double = row["score"]
+            let blockIDs: Data = row["blockIDs"]
             let title = MarkedText(marked: texts.title, singleCharacters: singles)
             let body = MarkedText(marked: texts.body, singleCharacters: singles)
             if !body.hits.isEmpty || (title.hits.isEmpty && !body.text.isEmpty) {
                 let excerpt = body.excerpt()
-                let blockID = excerpt.line.flatMap { blockID(at: $0, in: row["blockIDs"]) }
-                return SearchHit(
-                    noteID: noteID, blockID: blockID, source: .body, snippet: excerpt.text,
-                    highlights: excerpt.highlights, score: score)
+                let hitBlock: BlockID? = excerpt.line.flatMap { Self.blockID(at: $0, in: blockIDs) }
+                hits.append(
+                    SearchHit(
+                        noteID: noteID, blockID: hitBlock, source: .body, snippet: excerpt.text,
+                        highlights: excerpt.highlights, score: score))
+            } else {
+                hits.append(
+                    SearchHit(
+                        noteID: noteID, blockID: nil, source: .title, snippet: title.text, highlights: title.hits,
+                        score: score))
             }
-            return SearchHit(
-                noteID: noteID, blockID: nil, source: .title, snippet: title.text, highlights: title.hits, score: score)
         }
+        return hits
     }
 
     /// 正文第 `line` 行对应的块

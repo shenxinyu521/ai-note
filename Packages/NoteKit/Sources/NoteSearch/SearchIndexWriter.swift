@@ -38,10 +38,10 @@ enum SearchIndexWriter {
     /// 按笔记现在的样子更新它的索引行。笔记已经永久删除或者加了密，就把索引行删掉。
     private static func reindex(_ db: Database, _ noteID: NoteID, decoder: JSONDecoder) throws {
         let docID = try Int64.fetchOne(db, sql: "SELECT docID FROM search_docs WHERE noteID = ?", arguments: [noteID])
-        guard
-            let note = try Row.fetchOne(db, sql: "SELECT title, isLocked FROM notes WHERE id = ?", arguments: [noteID]),
-            !(note["isLocked"] as Bool)
-        else {
+        let note = try Row.fetchOne(db, sql: "SELECT title, isLocked FROM notes WHERE id = ?", arguments: [noteID])
+        var isLocked = true
+        if let note { isLocked = note["isLocked"] }
+        guard let note, !isLocked else {
             if let docID {
                 try db.execute(sql: "DELETE FROM search_fts WHERE rowid = ?", arguments: [docID])
                 try db.execute(sql: "DELETE FROM search_docs WHERE docID = ?", arguments: [docID])
@@ -56,14 +56,16 @@ enum SearchIndexWriter {
             arguments: [noteID])
         while let block = try blocks.next() {
             // 新版本 App 写的、这个版本不认识的块跳过，不能让整个队列卡住
-            guard let content = try? decoder.decode(BlockContent.self, from: block["content"] as Data) else { continue }
+            let data: Data = block["content"]
+            guard let content = try? decoder.decode(BlockContent.self, from: data) else { continue }
             let text = indexable(content.plainText)
             guard !text.isEmpty else { continue }
             lines.append(text)
             let id: BlockID = block["id"]
             withUnsafeBytes(of: id.uuid) { blockIDs.append(contentsOf: $0) }
         }
-        let title = indexable(note["title"])
+        let rawTitle: String = note["title"]
+        let title = indexable(rawTitle)
         let body = lines.joined(separator: "\n")
 
         if let docID {
