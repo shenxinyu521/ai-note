@@ -128,6 +128,8 @@ private actor ControlledSearchService: SearchService {
     private let base: InMemorySearchService
     private var gates: [String: AsyncGate] = [:]
     private var errors: [String: Error] = [:]
+    /// 收到过的查询词，按顺序
+    private(set) var queries: [String] = []
 
     init(repository: any NoteRepository) {
         self.base = InMemorySearchService(repository: repository)
@@ -139,6 +141,7 @@ private actor ControlledSearchService: SearchService {
     }
 
     func search(_ query: SearchQuery) async throws -> [SearchHit] {
+        queries.append(query.text)
         if let gate = gates[query.text] {
             await gate.enterAndWait()
         }
@@ -371,6 +374,60 @@ struct AppShellModelTests {
 
         taskB.cancel()
         taskB2.cancel()
+    }
+
+    /// 等到条件成立或者超时，返回最后条件是不是成立
+    private func eventually(within timeout: Duration = .seconds(5), _ condition: () -> Bool) async -> Bool {
+        let deadline = ContinuousClock.now + timeout
+        while !condition() {
+            guard ContinuousClock.now < deadline else { return false }
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        return true
+    }
+
+    @Test("4b. 搜索词不变、只切换范围时直接搜，不等防抖（防抖期间列表会是上一个范围的结果）")
+    func switchingScopeWithSameSearchTextSkipsDebounce() async throws {
+        let (repo, _, search, model, noteA, _, _) = try await makeFixture()
+        model.searchDebounce = .zero
+        // 只有甲的正文里有（乙的正文里有指向甲的链接，搜“笔记甲”会把乙也搜出来）
+        model.searchText = "甲的待办"
+        let allTask = Task { await model.observeCurrentList() }
+        #expect(await eventually { model.notes.map(\.id) == [noteA.id] })
+        try await repo.moveToTrash(noteA.id)
+        #expect(await eventually { model.notes.isEmpty })
+
+        // 防抖设得很长：切范围要是也等防抖，一分钟内都出不了结果
+        model.searchDebounce = .seconds(60)
+        allTask.cancel()
+        model.selection = .trash
+        let trashTask = Task { await model.observeCurrentList() }
+        #expect(await eventually(within: .seconds(2)) { model.notes.map(\.id) == [noteA.id] }, "切到废纸篓后马上出结果")
+        #expect(await search.queries.last == "甲的待办")
+
+        // 改搜索词照样要等防抖
+        trashTask.cancel()
+        model.searchText = "笔记"
+        let typingTask = Task { await model.observeCurrentList() }
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(await search.queries.last == "甲的待办", "搜索词改了要先等防抖")
+        typingTask.cancel()
+    }
+
+    @Test("4c. 连续打字时只搜最后一次")
+    func typingQuicklyOnlySearchesTheLastText() async throws {
+        let (_, _, search, model, _, noteB, _) = try await makeFixture()
+        model.searchDebounce = .milliseconds(300)
+        var task: Task<Void, Never>?
+        for text in ["笔", "笔记", "笔记乙"] {
+            task?.cancel()
+            model.searchText = text
+            task = Task { await model.observeCurrentList() }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(await eventually { model.notes.map(\.id) == [noteB.id] })
+        #expect(await search.queries == ["笔记乙"])
+        task?.cancel()
     }
 
     @Test("5. 同段落内多个笔记链接各自绑定独立跳转目标")

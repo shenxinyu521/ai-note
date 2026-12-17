@@ -88,6 +88,8 @@ final class AppShellModel {
     @ObservationIgnored private var listQueryGeneration: UInt64 = 0
     /// 搜索词停顿多久后才搜（docs/04 第 5.2 节）
     @ObservationIgnored var searchDebounce: Duration = .milliseconds(150)
+    /// 上一次真正查询时的搜索词（去掉首尾空白）：搜索词没变时不用再等防抖
+    @ObservationIgnored private var lastQueriedSearchText: String?
     @ObservationIgnored private var backlinksGeneration: UInt64 = 0
     /// 排队写入失败的次数（退出前据此判断有没有没存上的修改）
     @ObservationIgnored private var failedWriteCount: UInt64 = 0
@@ -261,11 +263,13 @@ final class AppShellModel {
             !Task.isCancelled && listQueryGeneration == generation && scopeTaskKey == expectedKey
         }
 
-        // 搜索词改了先停一下再搜，连续打字时只搜最后一次（改搜索词会取消这个任务重新开始）
-        if !trimmed.isEmpty {
+        // 搜索词改了先停一下再搜，连续打字时只搜最后一次（改搜索词会取消这个任务重新开始）。
+        // 只切了范围、排序或类型筛选时搜索词没变，直接搜：等的这段时间列表里还是上一个范围的结果
+        if !trimmed.isEmpty, trimmed != lastQueriedSearchText {
             try? await Task.sleep(for: searchDebounce)
             guard isCurrent() else { return }
         }
+        lastQueriedSearchText = trimmed
 
         for await latest in dependencies.repository.observeNotes(query) {
             guard isCurrent() else { return }
