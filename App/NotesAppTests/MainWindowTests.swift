@@ -285,6 +285,26 @@ struct SelectionDrawingTests {
         #expect(sidebar.interiorBackgroundStyle == .normal)
     }
 
+    @Test("单元格放进表格前就配好内容，排出来的字也都在卡片里（摘要行数不能按单元格自己的宽度量）")
+    func cardContentStaysInsideRow() {
+        let notebook = NotebookID()
+        let content = NoteCardContent(
+            note: Note(notebookID: notebook, title: "周会纪要 2", tags: ["旅行"]), title: "周会纪要 2",
+            notebookName: "周会", snippet: "周会纪要 2", date: .now)
+        let measurer = NoteCardMeasurer()
+        let lines = measurer.snippetLines(for: content, tableWidth: 330, compact: false)
+        #expect(lines == 1)
+        let cell = NoteCardCellView(frame: .zero)
+        cell.configure(content, now: .now, snippetLines: lines)
+        cell.frame = NSRect(
+            x: 0, y: 0, width: 330, height: measurer.rowHeight(for: content, tableWidth: 330, compact: false))
+        cell.layoutSubtreeIfNeeded()
+        for view in cell.subviews where !view.isHidden {
+            #expect(view.frame.minY >= NoteCardLayout.verticalInset)
+            #expect(view.frame.maxY <= cell.bounds.height - NoteCardLayout.verticalInset)
+        }
+    }
+
     @Test("卡片高度：有摘要的比没有的高，窄的时候摘要最多两行")
     func cardHeights() {
         let notebook = NotebookID()

@@ -171,7 +171,7 @@ struct NoteListTable: NSViewRepresentable {
             if let cell = table.view(atColumn: 0, row: row, makeIfNecessary: false) as? NoteCardCellView,
                 case .note(let content) = rows[row]
             {
-                cell.configure(content, now: parent?.now ?? .now, compact: isCompact)
+                cell.configure(content, now: parent?.now ?? .now, snippetLines: snippetLines(for: content))
             } else if let header = table.view(atColumn: 0, row: row, makeIfNecessary: false) as? NoteGroupHeaderView,
                 case .header(let title) = rows[row]
             {
@@ -181,6 +181,11 @@ struct NoteListTable: NSViewRepresentable {
 
         /// 列表窄的时候摘要只显示两行、不显示缩略图（docs/04 第 8 节第 4 条）
         private var isCompact: Bool { (table?.bounds.width ?? 330) < NoteCardLayout.compactBelowWidth }
+
+        /// 摘要几行：和行高用同一个宽度算，单元格自己还没放进表格时量不准
+        private func snippetLines(for content: NoteCardContent) -> Int {
+            measurer.snippetLines(for: content, tableWidth: table?.bounds.width ?? 330, compact: isCompact)
+        }
 
         // MARK: 选中
 
@@ -252,7 +257,7 @@ struct NoteListTable: NSViewRepresentable {
                     tableView.makeView(withIdentifier: NoteCardCellView.identifier, owner: nil) as? NoteCardCellView
                     ?? NoteCardCellView()
                 cell.identifier = NoteCardCellView.identifier
-                cell.configure(content, now: parent?.now ?? .now, compact: isCompact)
+                cell.configure(content, now: parent?.now ?? .now, snippetLines: snippetLines(for: content))
                 return cell
             case nil:
                 return nil
@@ -585,7 +590,7 @@ final class NoteCardCellView: NSTableCellView {
         return view as? NSTableView
     }
 
-    func configure(_ content: NoteCardContent, now: Date, compact: Bool) {
+    func configure(_ content: NoteCardContent, now: Date, snippetLines: Int) {
         let note = content.note
         let title = content.title.isEmpty ? "未命名笔记" : content.title
         titleLabel.stringValue = title
@@ -613,11 +618,9 @@ final class NoteCardCellView: NSTableCellView {
                 .font: NoteFont.snippet.nsFont, .foregroundColor: NoteColor.secondaryText.nsColor,
                 .paragraphStyle: paragraph,
             ])
-        let width = superview?.bounds.width ?? bounds.width
-        let measurer = NoteCardMeasurer()
-        snippetLines = snippet.isEmpty ? 0 : measurer.snippetLines(for: content, tableWidth: width, compact: compact)
-        snippetLabel.maximumNumberOfLines = snippetLines
-        snippetLabel.isHidden = snippetLines == 0
+        self.snippetLines = snippet.isEmpty ? 0 : snippetLines
+        snippetLabel.maximumNumberOfLines = self.snippetLines
+        snippetLabel.isHidden = self.snippetLines == 0
 
         // 废纸篓里写删除时间（剩余天数在 C-18）
         let time = NoteDateText.relative(content.date, now: now) + (note.isTrashed ? "删除" : "")
