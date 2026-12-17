@@ -9,9 +9,13 @@ public struct UnknownMigrationsError: Error, CustomStringConvertible {
 }
 
 enum StoreSchema {
-    /// 迁移到最新的表结构。库里有不认识的迁移时抛 `UnknownMigrationsError`，什么都不改。
-    static func migrate(_ writer: any DatabaseWriter) throws {
-        let migrator = makeMigrator()
+    /// 迁移到最新的表结构：先是 NoteStore 自己的迁移，再按顺序是各个扩展的迁移（`NoteStoreExtension`）。
+    /// 库里有不认识的迁移时抛 `UnknownMigrationsError`，什么都不改。
+    static func migrate(_ writer: any DatabaseWriter, extensions: [NoteStoreExtension] = []) throws {
+        var migrator = makeMigrator()
+        for migration in extensions.flatMap(\.migrations) {
+            migrator.registerMigration(migration.identifier, foreignKeyChecks: .immediate, migrate: migration.migrate)
+        }
         // GRDB 遇到不认识的迁移会跳过、照常迁移，所以要先自己检查。
         let unknown = try writer.read { db in
             try migrator.appliedIdentifiers(db).subtracting(migrator.migrations)

@@ -66,37 +66,6 @@ enum TextNormalizer {
         return folded.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil)
     }
 
-    /// 规范化任意词元（保留 CJK 原字，对非 CJK 部分做全角/大小写/变音折叠）。
-    static func normalizeMixedToken(_ substring: Substring) -> String {
-        var result = String()
-        result.reserveCapacity(substring.utf8.count)
-        var nonCJKStart: String.Index?
-
-        func flushNonCJK(upTo end: String.Index) {
-            guard let start = nonCJKStart else { return }
-            result.append(normalizeWord(substring[start..<end]))
-            nonCJKStart = nil
-        }
-
-        var idx = substring.startIndex
-        while idx < substring.endIndex {
-            let scalar = substring.unicodeScalars[idx]
-            if isCJK(scalar) {
-                flushNonCJK(upTo: idx)
-                result.unicodeScalars.append(scalar)
-            } else if isWordScalar(scalar)
-                || (nonCJKStart != nil && scalar.properties.generalCategory == .nonspacingMark)
-            {
-                if nonCJKStart == nil { nonCJKStart = idx }
-            } else {
-                flushNonCJK(upTo: idx)
-            }
-            idx = substring.unicodeScalars.index(after: idx)
-        }
-        flushNonCJK(upTo: substring.endIndex)
-        return result
-    }
-
     /// 从 FTS5 传入的 `(pText, nText)` 安全解码 UTF-8 字符串（不依赖末尾 NUL）。
     static func decodeUTF8(pText: UnsafePointer<CChar>?, nText: CInt) -> String {
         guard let pText, nText > 0 else { return "" }

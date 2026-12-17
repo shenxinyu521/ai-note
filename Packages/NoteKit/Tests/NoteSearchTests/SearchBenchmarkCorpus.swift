@@ -1,6 +1,14 @@
 import Foundation
 import NoteCore
-import NoteSearch
+
+/// 语料里的一篇笔记：标题，正文一段一行（写进笔记库时一段一个块）。
+struct CorpusDocument: Sendable {
+    var noteID: NoteID
+    var title: String
+    var body: String
+
+    var paragraphs: [String] { body.components(separatedBy: "\n") }
+}
 
 /// 确定性伪随机数生成器（SplitMix64），保证 1 万篇中英混合语料跨平台、跨次运行完全一致。
 struct SeededRNG {
@@ -66,7 +74,7 @@ struct EvaluationQuery {
     let category: EvaluationCategory
     let text: String
     /// 客观真值判定：不依赖任何分词器，直接按文档原文判定该文档是否相关。
-    let isRelevant: @Sendable (IndexedDocument) -> Bool
+    let isRelevant: @Sendable (CorpusDocument) -> Bool
     /// 期望在高亮子串中出现的规范化匹配检查。
     let highlightMatches: @Sendable ([String]) -> Bool
 }
@@ -250,9 +258,9 @@ enum SearchBenchmarkCorpus {
     ]
 
     /// 生成 `count` 篇可复现的中英混合笔记。
-    static func generateCorpus(count: Int, seed: UInt64 = defaultSeed) -> [IndexedDocument] {
+    static func generateCorpus(count: Int, seed: UInt64 = defaultSeed) -> [CorpusDocument] {
         var rng = SeededRNG(seed: seed)
-        var documents: [IndexedDocument] = []
+        var documents: [CorpusDocument] = []
         documents.reserveCapacity(count)
 
         let twoCharKeys = ["笔记", "搜索", "会议", "项目"]
@@ -335,7 +343,7 @@ enum SearchBenchmarkCorpus {
             }
 
             documents.append(
-                IndexedDocument(
+                CorpusDocument(
                     noteID: noteID,
                     title: title,
                     body: paragraphs.joined(separator: "\n")
@@ -370,7 +378,7 @@ enum SearchBenchmarkCorpus {
             queries.append(exactChineseQuery(category: .domainTerms, term: term))
         }
 
-        // 5. 英文单词（大小写不敏感）与前缀搜索
+        // 5. 英文单词（大小写不敏感）与前缀搜索。只有一个英文词时边打边搜按前缀匹配（FTS5QueryBuilder）
         for word in ["SwiftUI", "textkit", "grdb", "iCloud"] {
             let lower = word.lowercased()
             queries.append(
@@ -378,10 +386,10 @@ enum SearchBenchmarkCorpus {
                     category: .englishAndPrefix,
                     text: word,
                     isRelevant: { doc in
-                        containsASCIIWord(doc.title, word: lower) || containsASCIIWord(doc.body, word: lower)
+                        containsASCIIPrefix(doc.title, prefix: lower) || containsASCIIPrefix(doc.body, prefix: lower)
                     },
                     highlightMatches: { subs in
-                        subs.contains { $0.lowercased() == lower }
+                        subs.contains { $0.lowercased().hasPrefix(lower) }
                     }
                 )
             )

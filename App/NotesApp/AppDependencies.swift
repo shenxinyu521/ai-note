@@ -1,4 +1,6 @@
+import Foundation
 import NoteCore
+import NoteSearch
 import NoteStore
 import SwiftUI
 
@@ -12,12 +14,21 @@ struct AppDependencies: Sendable {
     var attachments: any AttachmentStore
     var ink: any InkStore
 
+    /// 打开笔记库时带上的扩展：全文索引的分词器和 `fts-index` 迁移（NoteStore 不能 import NoteSearch，
+    /// 由这里组装）。同一个库每次打开都要带上同一组，少了会被当成更新版本的库。
+    static let storeExtensions: [NoteStoreExtension] = [FTSSearchService.storeExtension]
+
+    /// 打开笔记库，规则见 `NoteLibrary.open(at:)`。App 里打开笔记库都走这里。
+    static func openLibrary(at directory: URL) throws(NoteLibraryOpenError) -> NoteLibrary {
+        try NoteLibrary.open(at: directory, extensions: storeExtensions)
+    }
+
     /// 真实的笔记库：沙盒容器里的 `library.sqlite`、`attachments/`、`ink/`（docs/02 第 5 节）。
+    /// `library` 要用 `openLibrary(at:)` 打开。
     static func live(_ library: NoteLibrary) -> AppDependencies {
         AppDependencies(
             repository: library.repository,
-            // TODO(C-12)：换成 NoteSearch 的 FTS5 实现
-            search: InMemorySearchService(repository: library.repository),
+            search: FTSSearchService(library: library),
             attachments: library.attachments,
             ink: library.ink
         )
