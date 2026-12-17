@@ -96,9 +96,12 @@ public protocol AttachmentStore: Sendable {
     func url(for ref: AttachmentRef) async throws -> URL
 }
 
+/// 手写数据按 drawingID 存取，每份是一个 `PKDrawing.dataRepresentation()`；存储只管字节，不解析内容。
+/// InkStoreContract 会逐条检查下面写的行为。
 public protocol InkStore: Sendable {
-    /// PKDrawing.dataRepresentation() 的数据；不存在时抛出 `notFound`。
+    /// 最后一次保存的数据，字节和保存时完全一致；不存在时抛出 `notFound(drawingID)`。
     func load(_ drawingID: UUID) async throws -> Data
+    /// 保存一份数据，已有的直接覆盖。同一份数据并发保存时，之后读出的是其中某一次的完整内容。
     func save(_ drawingID: UUID, data: Data) async throws
 }
 

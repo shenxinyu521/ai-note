@@ -1,7 +1,26 @@
 import GRDB
 
+/// 数据库里有 App 不认识的迁移：多半是更新版本的 App 写过这个库。
+/// 这时不能接着用：新版本可能改了表结构的含义，旧代码写进去的数据新版本不一定认。
+public struct UnknownMigrationsError: Error, CustomStringConvertible {
+    /// 不认识的迁移名字，按名字排序
+    public let identifiers: [String]
+    public var description: String { "数据库里有不认识的迁移：\(identifiers.joined(separator: "、"))" }
+}
+
 enum StoreSchema {
+    /// 迁移到最新的表结构。库里有不认识的迁移时抛 `UnknownMigrationsError`，什么都不改。
     static func migrate(_ writer: any DatabaseWriter) throws {
+        let migrator = makeMigrator()
+        // GRDB 遇到不认识的迁移会跳过、照常迁移，所以要先自己检查。
+        let unknown = try writer.read { db in
+            try migrator.appliedIdentifiers(db).subtracting(migrator.migrations)
+        }
+        guard unknown.isEmpty else { throw UnknownMigrationsError(identifiers: unknown.sorted()) }
+        try migrator.migrate(writer)
+    }
+
+    private static func makeMigrator() -> DatabaseMigrator {
         var migrator = DatabaseMigrator()
         migrator.registerMigration("v1") { db in
             // UUID 用 16 字节 BLOB。日期以 Foundation 参考日期为原点，保留 Date 的完整精度。
@@ -44,6 +63,6 @@ enum StoreSchema {
                     CREATE INDEX links_target ON links(targetNote);
                     """)
         }
-        try migrator.migrate(writer)
+        return migrator
     }
 }

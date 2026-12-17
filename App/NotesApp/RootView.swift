@@ -4,6 +4,7 @@ import SwiftUI
 /// 主窗口根视图：三栏 NavigationSplitView（侧栏 / 笔记列表 / 编辑区）。
 struct RootView: View {
     @Environment(\.dependencies) private var dependencies
+    @Environment(\.shellModelRegistry) private var registry
     @State private var model: AppShellModel?
 
     var body: some View {
@@ -16,9 +17,14 @@ struct RootView: View {
         }
         .task {
             if model == nil, let dependencies {
-                model = AppShellModel(dependencies: dependencies)
+                let created = AppShellModel(dependencies: dependencies)
+                registry?.register(created)
+                model = created
             }
         }
+        // 退出前要等每个窗口写完（AppDelegate.applicationShouldTerminate），关窗口时先把这个窗口的写完
+        .onAppear { if let model { registry?.register(model) } }
+        .onDisappear { if let model { registry?.windowClosed(model) } }
     }
 }
 

@@ -5,9 +5,10 @@ import NoteCore
 /// 磁盘上的附件存储，按内容寻址：附件放在 `<库目录>/attachments/<sha256 前两位>/<sha256>`，
 /// 内容相同的文件只存一份（见 docs/02-技术架构.md 第 5 节）。
 ///
-/// **写入规则**：内容先完整写进 `attachments/.incoming/` 下的临时文件，fsync 后再用 `rename(2)`
+/// **写入规则**：内容先完整写进 `attachments/.incoming/` 下的临时文件，落盘后再用 `rename(2)`
 /// 原子地放到最终路径，所以最终路径上永远不会出现写了一半的文件。临时目录和最终目录在同一个卷上，
 /// 改名一定是原子的。（要等内容读完才知道 sha256，没法提前写进最终所在的子目录。）
+/// 落盘用 `F_BARRIERFSYNC`，保证附件先于数据库里引用它的块落盘（见 `DurableFile`）。
 ///
 /// **并发**：没有可变状态，同一个库可以同时导入多个文件。同样的内容并发导入时，每次导入各写各的临时文件，
 /// 最后的改名谁先谁后都只是用完整的同样内容替换完整的同样内容，所以都成功、只留一份。
@@ -18,7 +19,7 @@ import NoteCore
 /// 符号链接同样当作坏文件替换；最终路径被目录占了时导入抛错，不认识的东西不删。
 ///
 /// 不做删除和垃圾回收：以后要配合引用计数和软删除规则一起做。进程崩溃时 `.incoming/` 里可能
-/// 留下临时文件，它们从不被引用，以后做清理时可以直接删除。
+/// 留下临时文件，它们从不被引用：打开笔记库时 `NoteLibrary` 调 `removeStaleTemporaryFiles(olderThan:)` 清理。
 public struct FileAttachmentStore: AttachmentStore {
     /// `<库目录>/attachments`
     public let directory: URL
@@ -59,7 +60,7 @@ public struct FileAttachmentStore: AttachmentStore {
             sha256: AttachmentRef.hexString(SHA256.hash(data: data)), mimeType: mimeType, fileName: fileName,
             byteCount: Int64(data.count))
         // 已经有完好的一份就不用再写
-        if Self.regularFileSize(at: fileURL(for: ref.sha256)) == ref.byteCount { return ref }
+        if DurableFile.regularFileSize(at: fileURL(for: ref.sha256)) == ref.byteCount { return ref }
         let temp = try makeTemporaryFile()
         do {
             try data.write(to: temp)
@@ -77,7 +78,7 @@ public struct FileAttachmentStore: AttachmentStore {
             throw NoteCoreError.invalid("附件 sha256 格式不对：\(ref.sha256)")
         }
         let url = fileURL(for: ref.sha256)
-        guard Self.regularFileSize(at: url) == ref.byteCount else {
+        guard DurableFile.regularFileSize(at: url) == ref.byteCount else {
             throw NoteCoreError.attachmentNotFound(sha256: ref.sha256)
         }
         return url
@@ -92,28 +93,26 @@ public struct FileAttachmentStore: AttachmentStore {
     }
 
     private func makeTemporaryFile() throws -> URL {
-        try Self.createDirectoryDurably(incomingDirectory)
-        let temp = incomingDirectory.appending(component: "\(UUID().uuidString).tmp")
-        guard FileManager.default.createFile(atPath: temp.path, contents: nil) else {
-            throw CocoaError(.fileWriteUnknown, userInfo: [NSFilePathErrorKey: temp.path])
-        }
-        return temp
+        try DurableFile.makeTemporaryFile(in: incomingDirectory)
+    }
+
+    /// 删掉 `.incoming/` 里修改时间早于 `cutoff` 的临时文件（进程崩溃后留下的），返回删掉的个数。
+    /// 正在导入的文件一直在写，修改时间是新的，所以只要 `cutoff` 够早（比如一天前）就不会误删。
+    @discardableResult
+    public func removeStaleTemporaryFiles(olderThan cutoff: Date) -> Int {
+        DurableFile.removeStaleTemporaryFiles(in: incomingDirectory, olderThan: cutoff)
     }
 
     /// 把写完整的临时文件放到最终路径。已经有完好的一份时删掉临时文件；
-    /// 没有、或者已有的大小不对时，fsync 临时文件后原子地改名替换，再 fsync 所在目录，保证断电后改名也还在。
+    /// 没有、或者已有的大小不对时，落盘后原子地改名替换，再让所在目录落盘，保证断电后改名也还在。
     /// （库里的块引用附件前，附件必须已经落盘：否则断电后数据库里有引用、磁盘上却没有文件。）
     private func install(_ temp: URL, sha256: String, byteCount: Int64) throws {
         let destination = fileURL(for: sha256)
-        if Self.regularFileSize(at: destination) == byteCount {
+        if DurableFile.regularFileSize(at: destination) == byteCount {
             try? FileManager.default.removeItem(at: temp)
             return
         }
-        let shard = destination.deletingLastPathComponent()
-        try Self.createDirectoryDurably(shard)
-        try Self.synchronize(temp)
-        try Self.rename(temp, to: destination)
-        try Self.synchronize(shard, directory: true)
+        try DurableFile.install(temp, at: destination)
     }
 
     private static func copyAndHash(from source: URL, to temp: URL) throws -> (sha256: String, byteCount: Int64) {
@@ -136,57 +135,5 @@ public struct FileAttachmentStore: AttachmentStore {
             if done { break }
         }
         return (AttachmentRef.hexString(hasher.finalize()), byteCount)
-    }
-
-    /// 普通文件的大小；不存在、不是普通文件（目录、符号链接等）时为 nil。不跟随符号链接。
-    static func regularFileSize(at url: URL) -> Int64? {
-        var info = stat()
-        let found = url.withUnsafeFileSystemRepresentation { path in
-            guard let path else { return false }
-            return lstat(path, &info) == 0
-        }
-        guard found, info.st_mode & S_IFMT == S_IFREG else { return nil }
-        return Int64(info.st_size)
-    }
-
-    /// 创建目录（含缺少的上级目录），并 fsync 每个新建目录的上级，保证断电后新目录的目录项也还在。
-    private static func createDirectoryDurably(_ url: URL) throws {
-        var created: [URL] = []
-        var current = url.standardizedFileURL
-        while !FileManager.default.fileExists(atPath: current.path), current.pathComponents.count > 1 {
-            created.append(current)
-            current = current.deletingLastPathComponent()
-        }
-        guard !created.isEmpty else { return }
-        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
-        for directory in created { try synchronize(directory.deletingLastPathComponent(), directory: true) }
-    }
-
-    private static func synchronize(_ url: URL, directory: Bool = false) throws {
-        let (fd, openErrno) = url.withUnsafeFileSystemRepresentation { path in
-            guard let path else { return (Int32(-1), EINVAL) }
-            let fd = open(path, directory ? O_RDONLY | O_DIRECTORY : O_WRONLY)
-            return (fd, errno)
-        }
-        guard fd >= 0 else { throw posixError("open", url, openErrno) }
-        defer { close(fd) }
-        guard fsync(fd) == 0 else { throw posixError("fsync", url, errno) }
-    }
-
-    private static func rename(_ from: URL, to: URL) throws {
-        let (result, renameErrno) = from.withUnsafeFileSystemRepresentation { fromPath in
-            to.withUnsafeFileSystemRepresentation { toPath in
-                guard let fromPath, let toPath else { return (Int32(-1), EINVAL) }
-                let result = Darwin.rename(fromPath, toPath)
-                return (result, errno)
-            }
-        }
-        guard result == 0 else { throw posixError("rename", to, renameErrno) }
-    }
-
-    private static func posixError(_ call: String, _ url: URL, _ code: Int32) -> Error {
-        POSIXError(
-            POSIXErrorCode(rawValue: code) ?? .EIO,
-            userInfo: [NSFilePathErrorKey: url.path, NSLocalizedFailureReasonErrorKey: "\(call) 失败"])
     }
 }

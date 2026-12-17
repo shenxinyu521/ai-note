@@ -1,30 +1,74 @@
+import AppKit
 import NoteCore
 import SwiftUI
 
 @main
 struct NotesApp: App {
-    @State private var dependencies: AppDependencies?
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
 
     var body: some Scene {
         WindowGroup {
-            Group {
-                if let dependencies {
-                    RootView()
-                        .environment(\.dependencies, dependencies)
-                } else {
-                    ProgressView()
-                }
-            }
-            .frame(minWidth: 900, minHeight: 600)
-            .task {
-                if dependencies == nil {
-                    dependencies = await AppDependencies.make()
-                }
-            }
+            LibraryGate(library: appDelegate.library)
+                .frame(minWidth: 900, minHeight: 600)
         }
         .commands {
             AppShellCommands()
         }
+    }
+}
+
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    let library = LibraryController()
+    private var isPreparingToTerminate = false
+
+    /// 退出（⌘Q、菜单、注销关机）前先把所有窗口还在防抖里的正文和标题、排队中的写入和手写全部写完，
+    /// 写完再退出。有没存上的（写失败、等了太久），先问一下。
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard case .ready = library.state else { return .terminateNow }
+        guard !isPreparingToTerminate else { return .terminateCancel }
+        isPreparingToTerminate = true
+        Task {
+            let unsaved = await library.registry.flushAll(timeout: .seconds(10))
+            let shouldQuit = unsaved.isEmpty || Self.confirmQuitDiscarding(unsaved)
+            isPreparingToTerminate = false
+            sender.reply(toApplicationShouldTerminate: shouldQuit)
+        }
+        return .terminateLater
+    }
+
+    private static func confirmQuitDiscarding(_ unsaved: [String]) -> Bool {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "有修改还没存上"
+        alert.informativeText =
+            "\(unsaved.joined(separator: "、"))没能存进笔记库。现在退出，这些修改会丢失；"
+            + "不退出的话，它们还在窗口里，可以稍后再试。"
+        alert.addButton(withTitle: "不退出")
+        let quit = alert.addButton(withTitle: "仍然退出")
+        quit.hasDestructiveAction = true
+        return alert.runModal() == .alertSecondButtonReturn
+    }
+}
+
+/// 按笔记库的状态显示：正在打开、主界面，或者打不开时的错误页。
+private struct LibraryGate: View {
+    let library: LibraryController
+
+    var body: some View {
+        Group {
+            switch library.state {
+            case .opening:
+                ProgressView("正在打开笔记库…")
+            case .ready(let dependencies):
+                RootView()
+                    .environment(\.dependencies, dependencies)
+                    .environment(\.shellModelRegistry, library.registry)
+            case .failed(let error):
+                LibraryErrorView(error: error)
+            }
+        }
+        .task { await library.open() }
     }
 }
 
