@@ -86,9 +86,10 @@ public final class FTSSearchService: SearchService, Sendable {
     /// 只给要返回的这几篇算。返回 nil 表示筛选条件不合法，一篇都没有。
     ///
     /// - 筛选条件和 `notes(in:)` 共用一份（NoteStore 的 `NoteConditions`），列都写成 `notes.<列名>`。
-    /// - **连接顺序用 `CROSS JOIN` 固定**：先从全文索引取命中的文档，再查 `search_docs`、`notes` 过滤。
-    ///   不固定时，有的 SQLite 版本（CI 的 macOS 26）会从标签、笔记本条件的 `IN` 列表出发，按笔记 id 查 `notes`，
-    ///   再对每篇笔记单独跑一次全文匹配，常用字加标签条件时 1 万篇要一两秒（C-14 审阅时查到，`SearchQueryPlanTests`）。
+    /// - **执行计划固定成**：扫全文索引 → 按 rowid 查 `search_docs` → 按 id 查 `notes` 再过滤（`SearchQueryPlanTests`）。
+    ///   `CROSS JOIN` 固定先后顺序；`+d.noteID` 让 SQLite 不能把标签条件的 `notes.id IN (…)` 传到
+    ///   `search_docs.noteID` 上。CI 的 macOS 26（SQLite 3.51.0）上原来就是这样传过去，按 `noteID` 索引查 `search_docs`，
+    ///   每个命中都要把整个标签列表（几千篇）探一遍，常用字加标签条件 1 万篇要一两秒（C-14 审阅时查到）。
     /// - 总篇数用窗口函数在同一次扫描里数，不用再查一遍。`bm25()` 不能和窗口函数写在同一层，所以先在子查询里算分数。
     package static func rankingSQL(match: String, filter: SearchFilter, limit: Int) -> SQL? {
         guard let condition = NoteConditions(filter).sql else { return nil }
@@ -98,7 +99,7 @@ public final class FTSSearchService: SearchService, Sendable {
                     notes.updatedAt AS updatedAt
                 FROM search_fts
                 CROSS JOIN search_docs d ON d.docID = search_fts.rowid
-                CROSS JOIN notes ON notes.id = d.noteID
+                CROSS JOIN notes ON notes.id = +d.noteID
                 WHERE search_fts MATCH \(match) AND NOT notes.isLocked AND \(condition)
             )
             SELECT docID, noteID, blockIDs, score, count(*) OVER () AS total FROM matched
