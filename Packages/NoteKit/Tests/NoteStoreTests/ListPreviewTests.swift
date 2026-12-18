@@ -1,0 +1,303 @@
+import Foundation
+import GRDB
+import NoteCore
+import NoteStore
+import Testing
+
+/// 列表卡片的预览（`note-list-preview` 迁移、`note_previews` 表）和侧栏篇数在真实库上的行为。
+/// 契约里的行为（规则、加密、分页、订阅）由 `RepositoryContract` 检查，这里只测存储层自己的事。
+@Suite("NoteStore 列表卡片和篇数")
+struct ListPreviewTests {
+    private func withDirectory(_ run: (URL) async throws -> Void) async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(component: "C22-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try await run(directory)
+    }
+
+    /// v1 的旧库（有笔记、块、图片、手写、加密和废纸篓里的笔记）升级：迁移给每篇笔记回填预览，结果和按规则现算的一样。
+    @Test func upgradeFromV1BackfillsEveryNote() async throws {
+        try await withDirectory { directory in
+            let book = Notebook(name: "收件箱", sortKey: "V")
+            let image = AttachmentRef(
+                sha256: String(repeating: "a", count: 64), mimeType: "image/png", fileName: "图.png", byteCount: 3)
+            let canvas = InkRef(width: 800, height: 1100, paper: .lined)
+            let text = Note(notebookID: book.id, title: "图文")
+            let sketch = Note(notebookID: book.id, kind: .handwriting, title: "手写")
+            let secret = Note(notebookID: book.id, title: "加密", isLocked: true)
+            let trashed = Note(notebookID: book.id, title: "废纸篓")
+            let empty = Note(notebookID: book.id, title: "空白")
+            do {
+                let library = try NoteLibrary.open(at: directory)
+                let repo = library.repository
+                try await repo.save(book)
+                let toggle = Block(noteID: text.id, sortKey: "2", content: .toggle("折叠"))
+                try await repo.create(
+                    text,
+                    blocks: [
+                        Block(noteID: text.id, sortKey: "1", content: .heading(level: 1, text: "迁移前\n写的")),
+                        toggle,
+                        Block(noteID: text.id, parentID: toggle.id, sortKey: "0", content: .image(image, width: 120)),
+                        Block(noteID: text.id, sortKey: "3", content: .paragraph("最后一段")),
+                    ])
+                try await repo.create(sketch, blocks: [Block(noteID: sketch.id, sortKey: "V", content: .ink(canvas))])
+                try await repo.create(
+                    secret, blocks: [Block(noteID: secret.id, sortKey: "V", content: .paragraph("不能出现在列表里"))])
+                try await repo.create(
+                    trashed, blocks: [Block(noteID: trashed.id, sortKey: "V", content: .paragraph("删掉之前写的"))])
+                try await repo.moveToTrash(trashed.id)
+                try await repo.create(empty, blocks: [])
+                try await rollBackToV1(repo)
+            }
+
+            let library = try NoteLibrary.open(at: directory)
+            let repo = library.repository
+            let migrations = try await repo.writer.read { db in
+                try String.fetchAll(db, sql: "SELECT identifier FROM grdb_migrations ORDER BY rowid")
+            }
+            #expect(migrations == ["v1", "note-list-preview"])
+
+            let active = try await repo.listItems(in: NoteQuery())
+            let inTrash = try await repo.listItems(in: NoteQuery(scope: .trash))
+            let previews = Dictionary(uniqueKeysWithValues: (active + inTrash).map { ($0.id, $0.preview) })
+            #expect(
+                previews[text.id]
+                    == NoteListPreview(summary: "迁移前 写的 折叠 最后一段", firstImage: image, ink: nil))
+            #expect(previews[sketch.id] == NoteListPreview(ink: canvas))
+            #expect(previews[secret.id] == .empty, "加密笔记回填空的预览")
+            #expect(previews[trashed.id]?.summary == "删掉之前写的", "废纸篓里的笔记也回填")
+            #expect(previews[empty.id] == .empty)
+            for (id, preview) in previews where id != secret.id {
+                #expect(preview == NoteListPreview(blocks: try await repo.blocks(of: id)), "和按规则现算的一样")
+            }
+            // 每篇笔记都有一行，加密的那行是空的
+            let (rowCount, secretRow) = try await repo.writer.read { db in
+                let count = try Int.fetchOne(db, sql: "SELECT count(*) FROM note_previews")
+                let row = try Row.fetchOne(
+                    db,
+                    sql:
+                        "SELECT summary, firstImage IS NULL AND ink IS NULL AS noRefs FROM note_previews WHERE noteID = ?",
+                    arguments: [secret.id])
+                let summary: String? = row?["summary"]
+                let noRefs: Bool? = row?["noRefs"]
+                return (count, summary.map { ($0, noRefs) })
+            }
+            #expect(rowCount == 5)
+            #expect(secretRow?.0 == "" && secretRow?.1 == true)
+        }
+    }
+
+    /// 摘要满了以后只解码可能是图片、手写的块：结果要和全部解码一样。解码不了的块（未来的块类型）跳过。
+    /// 没有嵌套（让 SQLite 按顺序给）和有嵌套（在内存里排先序）两条路都测。
+    @Test(arguments: [false, true])
+    func lateMediaIsFoundAfterSummaryIsFull(nested: Bool) async throws {
+        let repo = try GRDBNoteRepository.inMemory()
+        let note = Note(notebookID: UUID(), title: "长笔记")
+        let keys = SortKey.sequence(count: 205)
+        var blocks = (0..<200).map { index in
+            Block(noteID: note.id, sortKey: keys[index], content: .paragraph(RichText("第 \(index) 段，写满摘要以后还有很多")))
+        }
+        if nested {
+            // 第 3 段挂到第 1 段下面：按块树它排在第 1 段后面、第 2 段前面
+            blocks[3].parentID = blocks[1].id
+        }
+        let image = AttachmentRef(
+            sha256: String(repeating: "b", count: 64), mimeType: "image/jpeg", fileName: "image", byteCount: 9)
+        let fileNamedInk = AttachmentRef(
+            sha256: String(repeating: "c", count: 64), mimeType: "text/plain", fileName: "ink", byteCount: 1)
+        let canvas = InkRef(width: 10, height: 20, paper: .dotted)
+        blocks += [
+            // 文件名碰巧叫 "ink"：字节里有 "ink"，解码后发现不是手写块，接着往后找
+            Block(noteID: note.id, sortKey: keys[200], content: .file(fileNamedInk)),
+            Block(noteID: note.id, sortKey: keys[201], content: .paragraph("正文里写 \"image\" 不算图片")),
+            Block(noteID: note.id, sortKey: keys[202], content: .image(image, width: nil)),
+            Block(noteID: note.id, sortKey: keys[203], content: .ink(canvas)),
+        ]
+        try await repo.create(note, blocks: blocks)
+        // 未来版本的块类型：解码不了，跳过，不影响别的块
+        let future = UUID()
+        try await repo.writer.write { db in
+            try db.execute(
+                literal: """
+                    INSERT INTO blocks (id, noteID, sortKey, content, version, updatedAt)
+                    VALUES (\(future), \(note.id), \(SortKey.between(nil, keys[0])), \(Data(#"{"hologram":{}}"#.utf8)), 1, 0)
+                    """)
+        }
+        // 随便改一块，触发从库里重算
+        try await repo.apply(BlockChangeSet(upserts: [blocks[1]]), to: note.id)
+
+        let item = try #require(try await repo.listItems(in: NoteQuery()).first)
+        var expected = NoteListPreview(blocks: blocks)
+        #expect(expected.summary.count == NoteListPreview.summaryLength)
+        #expect(expected.summary.hasPrefix(nested ? "第 0 段，写满摘要以后还有很多 第 1 段，写满摘要以后还有很多 第 3 段" : "第 0 段"))
+        expected.firstImage = image
+        expected.ink = canvas
+        #expect(item.preview == expected)
+    }
+
+    /// 绕过 Repository 直接写进库的笔记（比如测试语料）没有预览行：列表照样列出来，预览是空的。
+    @Test func noteWithoutPreviewRowIsListedWithEmptyPreview() async throws {
+        let repo = try GRDBNoteRepository.inMemory()
+        let note = Note(notebookID: UUID(), title: "直接写进库的")
+        try await repo.create(note, blocks: [Block(noteID: note.id, sortKey: "V", content: .paragraph("正文"))])
+        try await repo.writer.write { db in try db.execute(sql: "DELETE FROM note_previews") }
+        let items = try await repo.listItems(in: NoteQuery())
+        #expect(items.map(\.id) == [note.id])
+        #expect(items.first?.preview == .empty)
+    }
+
+    /// 永久删除笔记时预览行跟着删（外键级联）。
+    @Test func deletingNoteRemovesItsPreview() async throws {
+        let repo = try GRDBNoteRepository.inMemory()
+        let note = Note(notebookID: UUID(), title: "要删的")
+        try await repo.create(note, blocks: [Block(noteID: note.id, sortKey: "V", content: .paragraph("正文"))])
+        try await repo.deletePermanently(note.id)
+        let count = try await repo.writer.read { db in try Int.fetchOne(db, sql: "SELECT count(*) FROM note_previews") }
+        #expect(count == 0)
+    }
+
+    /// 1 万篇笔记：一页列表卡片 < 100 毫秒，一次算完全部篇数 < 50 毫秒。数据在测试里生成，存在磁盘上的笔记库里；
+    /// 先当成 v1 的旧库写进去，再打开升级，顺便量回填要多久。
+    @Test func tenThousandNotes() async throws {
+        try await withDirectory { directory in
+            let fixture = TenThousandNotes()
+            do {
+                let library = try NoteLibrary.open(at: directory)
+                try await fixture.insert(into: library.repository)
+                try await rollBackToV1(library.repository)
+            }
+            let clock = ContinuousClock()
+            var opened: NoteLibrary?
+            let backfill = try clock.measure { opened = try NoteLibrary.open(at: directory) }
+            let repo = try #require(opened).repository
+
+            let pageQueries: [(String, NoteQuery, Int)] = [
+                ("全部第一页", NoteQuery(), 0),
+                ("全部第 100 页", NoteQuery(), 4_950),
+                ("笔记本（含子笔记本）", NoteQuery(scope: .notebook(fixture.notebooks[0].id, includeDescendants: true)), 0),
+                ("标签（含子标签）", NoteQuery(scope: .tag("工作")), 0),
+                ("置顶", NoteQuery(scope: .pinned), 0),
+                ("废纸篓", NoteQuery(scope: .trash), 0),
+                ("按标题", NoteQuery(sort: .titleAscending), 0),
+            ]
+            var pageTimes: [(String, Duration)] = []
+            for _ in 0..<5 {
+                for (name, query, offset) in pageQueries {
+                    var count = 0
+                    let elapsed = try await clock.measure {
+                        count = try await repo.listItems(in: query, offset: offset, limit: 50).count
+                    }
+                    #expect(count > 0, "\(name) 应有结果")
+                    pageTimes.append((name, elapsed))
+                }
+            }
+            var countTimes: [Duration] = []
+            var counts = NoteCounts()
+            for _ in 0..<10 {
+                countTimes.append(try await clock.measure { counts = try await repo.noteCounts() })
+            }
+            var fullList: [NoteListItem] = []
+            let fullTime = try await clock.measure { fullList = try await repo.listItems(in: NoteQuery()) }
+            let notesTime = try await clock.measure { _ = try await repo.notes(in: NoteQuery()) }
+
+            #expect(counts.all + counts.trash == 10_000)
+            #expect(counts.all == fullList.count)
+            #expect(
+                fullList.filter { $0.note.kind == .document }.allSatisfy {
+                    !$0.preview.summary.isEmpty || $0.note.isLocked
+                })
+
+            let slowestPage = try #require(pageTimes.max { $0.1 < $1.1 })
+            let sortedPages = pageTimes.map(\.1).sorted()
+            let sortedCounts = countTimes.sorted()
+            print(
+                """
+                [C-22] 1 万篇：回填 \(backfill)；一页 50 篇 \(pageTimes.count) 次 P50 \(sortedPages[sortedPages.count / 2])，\
+                最慢 \(slowestPage.1)（\(slowestPage.0)）；篇数 10 次 P50 \(sortedCounts[5])，最慢 \(sortedCounts[9])；\
+                不分页全部 \(fullList.count) 篇 \(fullTime)（对照：notes(in:) \(notesTime)）
+                """)
+            #expect(slowestPage.1 < .milliseconds(100), "最慢的一页：\(slowestPage.0) \(slowestPage.1)")
+            #expect(sortedCounts[9] < .milliseconds(50), "最慢的一次篇数：\(sortedCounts[9])")
+        }
+    }
+}
+
+/// 把库退回 v1：删掉 `note-list-preview` 建的表和迁移记录。v1 的表结构没变过，这样得到的库和 v1 写出来的一样。
+private func rollBackToV1(_ repo: GRDBNoteRepository) async throws {
+    try await repo.writer.write { db in
+        try db.execute(sql: "DROP TABLE note_previews")
+        try db.execute(sql: "DELETE FROM grdb_migrations WHERE identifier = 'note-list-preview'")
+        let tables = try String.fetchAll(
+            db, sql: "SELECT name FROM sqlite_schema WHERE type = 'table' AND name != 'grdb_migrations' ORDER BY name")
+        precondition(tables == ["blocks", "links", "note_tags", "notebooks", "notes"], "\(tables)")
+    }
+}
+
+/// 1 万篇测试笔记：5 个顶层笔记本各带 3 个子笔记本，中英混合正文，三篇里一篇有图，一成是整页手写，
+/// 带两级、三级标签，一些置顶、加密、在废纸篓里。一个事务里直接写表（逐篇 `create` 太慢），之后由迁移回填预览。
+private struct TenThousandNotes {
+    let notebooks: [Notebook]
+
+    init() {
+        var notebooks: [Notebook] = []
+        let keys = SortKey.sequence(count: 5)
+        for (index, key) in keys.enumerated() {
+            let parent = Notebook(name: "笔记本 \(index)", sortKey: key)
+            notebooks.append(parent)
+            for (childIndex, childKey) in SortKey.sequence(count: 3).enumerated() {
+                notebooks.append(Notebook(parentID: parent.id, name: "子笔记本 \(index)-\(childIndex)", sortKey: childKey))
+            }
+        }
+        self.notebooks = notebooks
+    }
+
+    func insert(into repo: GRDBNoteRepository) async throws {
+        for notebook in notebooks { try await repo.save(notebook) }
+        let notebookIDs = notebooks.map(\.id)
+        let encoder = JSONEncoder()
+        let sentences = [
+            "今天和团队讨论了 Swift 并发的迁移方案，", "会议纪要：下周发布 beta 版本，", "读书笔记：《设计模式》第三章，",
+            "Follow up with the design review and update the roadmap.", "记录一下 SQLite FTS5 的分词器怎么注册，",
+            "买菜：西红柿、鸡蛋、葱，", "The quick brown fox jumps over the lazy dog. ",
+        ]
+        try await repo.writer.write { db in
+            let base = Date.now.timeIntervalSinceReferenceDate - 10_000 * 60
+            for index in 0..<10_000 {
+                let id = UUID()
+                let kind: NoteKind = index % 10 == 9 ? .handwriting : .document
+                let time = base + Double(index) * 60
+                try db.execute(
+                    literal: """
+                        INSERT INTO notes (id, notebookID, kind, title, isPinned, isLocked, createdAt, updatedAt, deletedAt)
+                        VALUES (\(id), \(notebookIDs[index % notebookIDs.count]), \(kind.rawValue), \("笔记 \(index)"),
+                            \(index % 97 == 0), \(index % 101 == 0), \(time), \(time), \(index % 50 == 0 ? time : nil))
+                        """)
+                for tag in ["工作/项目\(index % 7)", index % 3 == 0 ? "读书/\(index % 5)/摘抄" : "生活"] {
+                    try db.execute(literal: "INSERT INTO note_tags (noteID, tag) VALUES (\(id), \(tag))")
+                }
+                var contents: [BlockContent]
+                if kind == .handwriting {
+                    contents = [.ink(InkRef(width: 800, height: 1100, paper: .lined))]
+                } else {
+                    contents = [.heading(level: 1, text: RichText("标题 \(index)"))]
+                    for paragraph in 0..<4 {
+                        let text = (0..<3).map { sentences[(index + paragraph + $0) % sentences.count] }.joined()
+                        contents.append(.paragraph(RichText(text)))
+                    }
+                    if index % 3 == 0 {
+                        let hash = String(format: "%064x", index)
+                        let ref = AttachmentRef(
+                            sha256: hash, mimeType: "image/png", fileName: "\(index).png", byteCount: 1)
+                        contents.insert(.image(ref, width: nil), at: 2)
+                    }
+                }
+                for (content, key) in zip(contents, SortKey.sequence(count: contents.count)) {
+                    try db.execute(
+                        literal: """
+                            INSERT INTO blocks (id, noteID, sortKey, content, version, updatedAt)
+                            VALUES (\(UUID()), \(id), \(key), \(try encoder.encode(content)), 1, \(time))
+                            """)
+                }
+            }
+        }
+    }
+}

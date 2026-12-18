@@ -27,6 +27,16 @@ public protocol NoteRepository: Sendable {
     /// 不包括笔记自己链接自己，也不包括废纸篓里的笔记和已删除的块。
     func backlinks(to note: NoteID) async throws -> [LinkHit]
 
+    /// 笔记列表的卡片：和 `notes(in:)` 同样的笔记、同样的顺序，每篇带上预览（摘要、第一张图片、手写画布）。
+    /// - 预览按 `NoteListPreview(blocks:)` 的规则，用笔记现在的未删除块算；加密笔记是 `NoteListPreview.empty`。
+    ///   存储层在保存块（`create`、`apply`）和加密、解密（`update` 改了 `isLocked`）时算好存着，查询时不读块。
+    /// - 分页：跳过前 `offset` 篇，最多返回 `limit` 篇；`limit` 为 nil 表示一直取到最后。
+    ///   `offset` 超出范围时返回空数组；`offset` 或 `limit` 是负数时抛出 `NoteCoreError.invalid`。
+    func listItems(in query: NoteQuery, offset: Int, limit: Int?) async throws -> [NoteListItem]
+
+    /// 侧栏每一行的篇数，见 `NoteCounts`。
+    func noteCounts() async throws -> NoteCounts
+
     // MARK: 写入
 
     /// 新建或修改笔记本（按 id 判断）。
@@ -73,6 +83,19 @@ public protocol NoteRepository: Sendable {
     /// 即使这篇笔记本来就没有块（订阅方据此知道笔记已不存在）。
     /// 结果没有变化时可以不推送。
     func observeBlocks(of note: NoteID) -> AsyncStream<[Block]>
+
+    /// 订阅列表卡片（全部，不分页），行为同 `observeNotes`。正文改了、预览跟着变了也会推送。
+    func observeListItems(_ query: NoteQuery) -> AsyncStream<[NoteListItem]>
+
+    /// 订阅侧栏篇数，行为同 `observeNotes`。
+    func observeNoteCounts() -> AsyncStream<NoteCounts>
+}
+
+extension NoteRepository {
+    /// 全部列表卡片，不分页。
+    public func listItems(in query: NoteQuery) async throws -> [NoteListItem] {
+        try await listItems(in: query, offset: 0, limit: nil)
+    }
 }
 
 // MARK: - 附件与手写数据

@@ -66,11 +66,14 @@ public struct GRDBNoteRepository: NoteRepository {
             for block in blocks {
                 try Self.saveBlock(db, block, to: note.id, at: now, inserting: true)
             }
+            // 新建时块就是传进来的这些，不用再从库里读
+            try ListPreviewStore.save(db, note.isLocked ? .empty : NoteListPreview(blocks: blocks), for: note.id)
         }
     }
 
     public func update(_ note: Note) async throws {
         try await writer.write { db in
+            let wasLocked = try Bool.fetchOne(db, sql: "SELECT isLocked FROM notes WHERE id = ?", arguments: [note.id])
             try db.execute(
                 literal: """
                     UPDATE notes SET notebookID = \(note.notebookID), kind = \(note.kind.rawValue), title = \(note.title),
@@ -80,6 +83,8 @@ public struct GRDBNoteRepository: NoteRepository {
             guard db.changesCount == 1 else { throw NoteCoreError.notFound(note.id) }
             try db.execute(literal: "DELETE FROM note_tags WHERE noteID = \(note.id)")
             try Self.insertTags(db, note)
+            // 加密时清掉预览，解密时按现在的块重算
+            if wasLocked != note.isLocked { try ListPreviewStore.refresh(db, note.id) }
         }
     }
 
@@ -114,6 +119,7 @@ public struct GRDBNoteRepository: NoteRepository {
                         """)
             }
             try db.execute(literal: "UPDATE notes SET updatedAt = \(now) WHERE id = \(note)")
+            try ListPreviewStore.refresh(db, note)
         }
     }
 

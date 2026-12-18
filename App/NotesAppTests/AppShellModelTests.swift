@@ -76,6 +76,12 @@ private actor ControlledRepository: NoteRepository {
         return try await base.backlinks(to: note)
     }
 
+    func listItems(in query: NoteQuery, offset: Int, limit: Int?) async throws -> [NoteListItem] {
+        try await base.listItems(in: query, offset: offset, limit: limit)
+    }
+
+    func noteCounts() async throws -> NoteCounts { try await base.noteCounts() }
+
     func save(_ notebook: Notebook) async throws { try await base.save(notebook) }
     func create(_ note: Note, blocks: [Block]) async throws { try await base.create(note, blocks: blocks) }
 
@@ -101,6 +107,14 @@ private actor ControlledRepository: NoteRepository {
 
     nonisolated func observeNotes(_ query: NoteQuery) -> AsyncStream<[Note]> {
         base.observeNotes(query)
+    }
+
+    nonisolated func observeListItems(_ query: NoteQuery) -> AsyncStream<[NoteListItem]> {
+        base.observeListItems(query)
+    }
+
+    nonisolated func observeNoteCounts() -> AsyncStream<NoteCounts> {
+        base.observeNoteCounts()
     }
 
     nonisolated func observeBlocks(of note: NoteID) -> AsyncStream<[Block]> {
