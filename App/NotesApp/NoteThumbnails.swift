@@ -157,11 +157,12 @@ final class NoteThumbnailCache {
             let rep = NSBitmapImageRep(
                 bitmapDataPlanes: nil, pixelsWide: Int(pixelSize), pixelsHigh: Int(pixelSize), bitsPerSample: 8,
                 samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0,
-                bitsPerPixel: 0),
-            let context = NSGraphicsContext(bitmapImageRep: rep)
+                bitsPerPixel: 0)
         else { return nil }
-        // 按点画：52pt 见方，像素是两倍
+        // 按点画：52pt 见方，像素是两倍。要在建绘图上下文之前设：上下文按这时的尺寸定缩放，
+        // 之后再设的话还是一个点一个像素，整张缩略图会挤在左下角四分之一
         rep.size = NSSize(width: side, height: side)
+        guard let context = NSGraphicsContext(bitmapImageRep: rep) else { return nil }
         let appearance = NSAppearance(named: isDark ? .darkAqua : .aqua) ?? NSAppearance.currentDrawing()
         appearance.performAsCurrentDrawingAppearance {
             let strokes = inkCropRect(for: drawing).map { drawing.image(from: $0, scale: pixelSize / $0.width) }

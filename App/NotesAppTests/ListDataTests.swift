@@ -279,6 +279,34 @@ struct ListDataTests {
         #expect(NoteThumbnailCache.inkThumbnail(PKDrawing(), isDark: true) != nil)
     }
 
+    @Test("手写缩略图铺满整块：从左上角到右下角的一笔，缩略图两头都有笔迹（不能挤在左下角）")
+    func inkThumbnailFillsSquare() throws {
+        let samples = [CGPoint(x: 100, y: 100), CGPoint(x: 400, y: 400)].enumerated().map {
+            InkSample(location: $1, timestamp: Double($0) * 0.01)
+        }
+        let stroke = try #require(InkStrokeConverter.makeStroke(from: samples, brush: InkBrush(), creationDate: .now))
+        let image = try #require(NoteThumbnailCache.inkThumbnail(PKDrawing(strokes: [stroke]), isDark: false))
+        let rep = try #require(image.representations.first as? NSBitmapImageRep)
+        // 一块 9×9 像素里最暗的点：浅色外观下纸是白的，笔迹是黑的
+        func darkest(aroundX x: Int, y: Int) -> CGFloat {
+            var result: CGFloat = 1
+            for dy in -4...4 {
+                for dx in -4...4 {
+                    // 圆角外面是透明的，不算
+                    guard let color = rep.colorAt(x: x + dx, y: y + dy)?.usingColorSpace(.sRGB),
+                        color.alphaComponent > 0.5
+                    else { continue }
+                    result = min(result, (color.redComponent + color.greenComponent + color.blueComponent) / 3)
+                }
+            }
+            return result
+        }
+        let side = rep.pixelsWide
+        #expect(darkest(aroundX: side * 15 / 100, y: side * 15 / 100) < 0.5, "左上角有笔迹")
+        #expect(darkest(aroundX: side * 85 / 100, y: side * 85 / 100) < 0.5, "右下角有笔迹")
+        #expect(darkest(aroundX: side * 75 / 100, y: side * 25 / 100) > 0.8, "右上方是空白纸")
+    }
+
     @Test("缩略图缓存：第一次返回空并开始加载，加载好后通知，再取就有；手写画布改过后重画")
     func thumbnailCacheLoadsAndInvalidates() async throws {
         let library = InkLibrary(store: ink)
