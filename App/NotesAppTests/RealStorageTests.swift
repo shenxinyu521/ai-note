@@ -260,7 +260,10 @@ struct ShellModelRegistryTests {
         let id = try #require(model.selectedNoteID)
         model.applyBlockChanges(paragraphChange(in: id), to: id)
         await model.waitForPendingMutations(of: id)
-        #expect(model.errorMessage != nil)
+        // 正文是后台保存：失败时编辑区顶上显示横幅，不弹窗
+        #expect(model.saveFailure?.bodyFailed == true)
+        #expect(model.saveFailure?.bodyNotes.map(\.id) == [id], "横幅记着是哪篇没存上")
+        #expect(model.errorMessage == nil)
 
         #expect(await registry.flushAll(timeout: .seconds(10)).isClean)
         model.editTitle(of: id, to: "存不上的标题")

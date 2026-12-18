@@ -1,8 +1,8 @@
 import SwiftUI
 
-// NoteDesign：界面的设计变量（A-04）。
+// NoteDesign：界面的设计变量（A-04 建立，C-11 按 docs/04 第 3 节定稿）。
 //
-// - `NoteColor`：颜色，按用途命名，底层是系统动态颜色，浅色/深色自动切换。
+// - `NoteColor`：颜色，按用途命名，一套固定的纸面暖色，浅色/深色/增强对比度自动切换。
 // - `NoteFont`：字体，基于系统字体，中文自动回退到苹方。
 // - `NoteSpacing`：间距刻度。
 // - `NoteRadius`：圆角。
@@ -34,18 +34,18 @@ public enum NoteSpacing {
     public static let scale: [CGFloat] = [xxs, xs, sm, md, lg, xl, xxl]
 }
 
-/// 圆角。
+/// 圆角（docs/04 第 3.6 节）。
 public enum NoteRadius {
-    /// 4：小控件、标签。
+    /// 4：行内代码、高亮的底色，标签联想里的行。
     public static let small: CGFloat = 4
-    /// 8：卡片、列表里的条目、编辑器里的图片、手写画布。
+    /// 8：侧栏选中底色、图片、缩略图、横幅里的按钮、手写画布、M2 的代码块。
     public static let medium: CGFloat = 8
-    /// 12：面板、弹出层。
+    /// 12：列表卡片、面板、弹层。
     public static let large: CGFloat = 12
 }
 
 /// 毛玻璃材质。只有 SwiftUI 版；AppKit 里用 `NSVisualEffectView`。
 public enum NoteMaterial {
-    /// 和工具栏一样的材质：横幅、底部面板。
+    /// 和工具栏一样的材质：底部面板。横幅改用状态色淡底（`dangerBackground`、`warningBackground`），不用毛玻璃。
     public static var bar: Material { .bar }
 }

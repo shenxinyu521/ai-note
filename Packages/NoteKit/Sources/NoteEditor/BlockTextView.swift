@@ -136,6 +136,27 @@ public final class BlockTextView: NSTextView {
         fatalError("BlockTextView does not support NSCoder")
     }
 
+    /// 正文栏的宽度和留白。nil 表示固定留白（左右 24、上下 18）。
+    public var column: NoteEditorColumn? {
+        didSet {
+            if column != oldValue { applyColumn() }
+        }
+    }
+
+    override public func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        applyColumn()
+    }
+
+    /// 按编辑器现在的宽度算左右留白：正文最宽 `maxTextWidth`，再宽就居中
+    private func applyColumn() {
+        guard let column else { return }
+        let padding = textContainer?.lineFragmentPadding ?? 0
+        let inset = NSSize(
+            width: max(0, column.textLeading(in: bounds.width) - padding), height: column.verticalPadding)
+        if textContainerInset != inset { textContainerInset = inset }
+    }
+
     private func configureDefaults(initialHeight: CGFloat) {
         isRichText = true
         allowsUndo = true

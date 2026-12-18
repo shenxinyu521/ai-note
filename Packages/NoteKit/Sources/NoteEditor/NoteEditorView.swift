@@ -38,6 +38,27 @@ public final class NoteEditorController {
     }
 }
 
+/// 正文栏：正文最宽多少、左右至少留多少、上下留多少。编辑器比正文宽时正文居中。
+public struct NoteEditorColumn: Equatable, Sendable {
+    /// 正文（文字本身）最宽多少
+    public var maxTextWidth: CGFloat
+    /// 正文左右至少留多少
+    public var horizontalPadding: CGFloat
+    /// 正文上下留多少
+    public var verticalPadding: CGFloat
+
+    public init(maxTextWidth: CGFloat, horizontalPadding: CGFloat, verticalPadding: CGFloat) {
+        self.maxTextWidth = maxTextWidth
+        self.horizontalPadding = horizontalPadding
+        self.verticalPadding = verticalPadding
+    }
+
+    /// 编辑器宽 `width` 时，正文左边缘离编辑器左边多远（编辑器上方的标题等内容按它对齐）
+    public func textLeading(in width: CGFloat) -> CGFloat {
+        max(horizontalPadding, ((width - maxTextWidth) / 2).rounded(.down))
+    }
+}
+
 /// 基于 TextKit 2 的 SwiftUI 块式编辑器组件（内部托管 `NSScrollView` + `BlockTextView`，
 /// 避免被外层 SwiftUI `ScrollView` 强制全量排版，确保 5000 段长文档走视口懒布局）。
 public struct NoteEditorView: NSViewRepresentable {
@@ -49,6 +70,8 @@ public struct NoteEditorView: NSViewRepresentable {
     public let onConfirmedChange: (NoteID, BlockChangeSet, [Block]) -> Void
     public let onOpenNoteLink: (NoteID) -> Void
     public let onLoadMetrics: ((EditorLoadMetrics) -> Void)?
+    /// 正文栏的宽度和留白；nil 表示固定留白
+    public let column: NoteEditorColumn?
 
     public init(
         noteID: NoteID,
@@ -58,7 +81,8 @@ public struct NoteEditorView: NSViewRepresentable {
         controller: NoteEditorController? = nil,
         onConfirmedChange: @escaping (NoteID, BlockChangeSet, [Block]) -> Void,
         onOpenNoteLink: @escaping (NoteID) -> Void = { _ in },
-        onLoadMetrics: ((EditorLoadMetrics) -> Void)? = nil
+        onLoadMetrics: ((EditorLoadMetrics) -> Void)? = nil,
+        column: NoteEditorColumn? = nil
     ) {
         self.noteID = noteID
         self.blocks = blocks
@@ -68,6 +92,7 @@ public struct NoteEditorView: NSViewRepresentable {
         self.onConfirmedChange = onConfirmedChange
         self.onOpenNoteLink = onOpenNoteLink
         self.onLoadMetrics = onLoadMetrics
+        self.column = column
     }
 
     public func makeCoordinator() -> Coordinator {
@@ -86,6 +111,7 @@ public struct NoteEditorView: NSViewRepresentable {
         let textView = BlockTextView.makeTextKit2View(frame: CGRect(x: 0, y: 0, width: 720, height: 600))
         textView.isEditable = isEditable
         textView.changeEmitDebounce = .milliseconds(300)
+        textView.column = column
         scrollView.documentView = textView
 
         context.coordinator.textView = textView
@@ -108,6 +134,7 @@ public struct NoteEditorView: NSViewRepresentable {
         if textView.isEditable != isEditable {
             textView.isEditable = isEditable
         }
+        textView.column = column
 
         if context.coordinator.loadedNoteID != noteID {
             // 切换笔记前先结束旧笔记的输入会话并立即冲刷未落库的防抖编辑

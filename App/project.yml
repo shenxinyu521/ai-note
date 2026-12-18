@@ -5,6 +5,8 @@ options:
   deploymentTarget:
     macOS: "26.0"
   createIntermediateGroups: true
+  # App 只有中文界面：系统给的菜单（文件、编辑、显示、窗口……）和日期按简体中文显示
+  developmentLanguage: zh-Hans
 settings:
   base:
     SWIFT_VERSION: "6.0"

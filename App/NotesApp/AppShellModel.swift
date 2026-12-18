@@ -53,14 +53,47 @@ final class AppShellModel {
     let titleDebounceDuration: Duration
     /// 所有手写画布共用的读写入口：保存串行执行，切回笔记时先读还没写完的数据
     let inkLibrary: InkLibrary
+    /// 列表卡片的缩略图
+    let thumbnails: NoteThumbnailCache
 
-    var selection: SidebarDestination? = .all
+    var selection: SidebarDestination? = .all {
+        didSet { fallBackFromMissingTag() }
+    }
+    /// 编辑区显示的笔记（多选时是最后点的那篇）
     var selectedNoteID: NoteID? {
         didSet {
             if let oldValue, oldValue != selectedNoteID {
                 scheduleCommitPendingTitle(for: oldValue)
+                // 手写数据保存时笔记的修改时间不变，离开这篇时让它的缩略图重画
+                if let ink = previews[oldValue]?.ink { thumbnails.invalidate(ink.drawingID) }
+            }
+            // 从别处改了编辑区的笔记（新建、跳转、列表刷新）时，多选跟着变成只选这一篇
+            if let selectedNoteID {
+                if !selectedNoteIDs.contains(selectedNoteID) { selectedNoteIDs = [selectedNoteID] }
+            } else if !selectedNoteIDs.isEmpty {
+                selectedNoteIDs = []
             }
         }
+    }
+    /// 列表里选中的全部笔记（⌘ 点、⇧ 点多选）。右键菜单、置顶、移到废纸篓对它们一起操作
+    var selectedNoteIDs: Set<NoteID> = []
+    /// 列表是不是第一响应者：“移到废纸篓”（⌘⌫）只在这时可用，编辑区里 ⌘⌫ 要交回文字系统（docs/04 第 7.2 节）
+    var isListFocused = false
+    /// 交给编辑区去做的事（菜单、列表按键触发，编辑区收到后执行）
+    private(set) var editorCommand: EditorCommandRequest?
+    /// 后台保存失败时编辑区顶上的横幅（docs/04 第 5.11 节）
+    var saveFailure: SaveFailure?
+    /// 调试菜单：手写画布显示测量工具
+    var showsInkDebugTools = false
+
+    func send(_ command: EditorCommand) {
+        editorCommand = EditorCommandRequest(id: (editorCommand?.id ?? 0) &+ 1, command: command)
+    }
+
+    /// 横幅上的“重试”：标题草稿还在，重新排进写入队列
+    func retryFailedSaves() {
+        saveFailure = nil
+        flushAllPendingTitles()
     }
     var sort: NoteQuery.Sort = .updatedDescending
     var kindFilter: NoteKind?
@@ -68,16 +101,47 @@ final class AppShellModel {
     var isSearchPresented: Bool = false
 
     var notebooks: [Notebook] = []
-    var notes: [Note] = []
+    /// 列表里的笔记（`observeListItems`）。笔记多时限制刷新频率，最多比数据库晚 `listRefreshInterval`，
+    /// 所以只用它的顺序和“在不在列表里”；某篇笔记现在是什么状态（标题、置顶、在不在废纸篓）用 `latestNote(_:)`
+    var notes: [Note] = [] {
+        didSet {
+            listNotesByID = Dictionary(notes.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            leavingList = leavingList.filter { listNotesByID[$0] != nil }
+            pruneSavedTitles()
+        }
+    }
+    /// 列表卡片的摘要、第一张图片、手写画布（C-22 的 `observeListItems`），按笔记 ID
+    var previews: [NoteID: NoteListPreview] = [:]
     var searchSnippets: [NoteID: String] = [:]
-    var allActiveNotes: [Note] = []
-    var trashedNotes: [Note] = []
+    /// 侧栏篇数（C-22 的 `observeNoteCounts`）
+    var counts = NoteCounts()
+    /// 全部笔记和废纸篓（`observeNotes`，不限制刷新频率）。某篇笔记现在的状态从这里取，见 `latestNote(_:)`
+    var allActiveNotes: [Note] = [] {
+        didSet {
+            activeByID = Dictionary(allActiveNotes.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            pruneSavedTitles()
+        }
+    }
+    var trashedNotes: [Note] = [] {
+        didSet {
+            trashedByID = Dictionary(trashedNotes.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            pruneSavedTitles()
+        }
+    }
+    private(set) var listNotesByID: [NoteID: Note] = [:]
+    private(set) var activeByID: [NoteID: Note] = [:]
+    private(set) var trashedByID: [NoteID: Note] = [:]
     var pendingTitleDrafts: [NoteID: String] = [:]
+    /// 刚存好的标题。存好以后列表最多晚 `listRefreshInterval` 才推来新标题，全部笔记也要晚一点；
+    /// 这期间卡片和标题框显示这里的，不退回旧标题。列表和全部笔记都跟上了再清掉（`pruneSavedTitles`）。
+    /// 和 `pendingTitleDrafts` 分开：那里只放还没存上的，`flushPendingWrites` 靠它判断有没有没存上的修改
+    private(set) var savedTitles: [NoteID: SavedTitle] = [:]
 
     private(set) var blocksState: NoteBlocksState?
     private(set) var backlinksState: NoteBacklinksState?
 
-    var pendingPermanentDelete: Note?
+    /// 等用户确认永久删除的笔记（多选时是几篇）
+    var pendingPermanentDelete: [Note] = []
     var isPresentingNewNotebook: Bool = false
     var newNotebookParentID: NotebookID?
     var errorMessage: String?
@@ -86,8 +150,16 @@ final class AppShellModel {
     @ObservationIgnored private var titleDraftRevisions: [NoteID: UInt64] = [:]
     @ObservationIgnored private var noteMutationTails: [NoteID: (id: UUID, task: Task<Void, Never>)] = [:]
     @ObservationIgnored private var listQueryGeneration: UInt64 = 0
+    /// 正在移出列表的笔记（移到废纸篓、恢复、永久删除）：列表有限频，它们可能还留在列表里，选相邻的那篇时跳过。
+    /// 列表里没有它了、或者操作失败了，就从这里拿掉
+    @ObservationIgnored private var leavingList: Set<NoteID> = []
+    /// 存储层推来过篇数（之前侧栏还没有标签，不能据此判断选中的标签在不在）
+    @ObservationIgnored private var hasCounts = false
     /// 搜索词停顿多久后才搜（docs/04 第 5.2 节）
     @ObservationIgnored var searchDebounce: Duration = .milliseconds(150)
+    /// 列表篇数到了 `listRefreshThrottleCount`，两次刷新之间至少隔这么久（见 `observeCurrentList`）
+    @ObservationIgnored var listRefreshInterval: Duration = .seconds(1)
+    @ObservationIgnored var listRefreshThrottleCount = 2_000
     /// 上一次真正查询时的搜索词（去掉首尾空白）：搜索词没变时不用再等防抖
     @ObservationIgnored private var lastQueriedSearchText: String?
     @ObservationIgnored private var backlinksGeneration: UInt64 = 0
@@ -104,6 +176,7 @@ final class AppShellModel {
         self.dependencies = dependencies
         self.titleDebounceDuration = titleDebounceDuration
         self.inkLibrary = InkLibrary(store: dependencies.ink)
+        self.thumbnails = NoteThumbnailCache(attachments: dependencies.attachments, inkLibrary: inkLibrary)
     }
 
     var activeDestination: SidebarDestination { selection ?? .all }
@@ -122,10 +195,20 @@ final class AppShellModel {
     }
 
     var selectedNote: Note? {
-        guard let selectedNoteID else { return nil }
-        return notes.first { $0.id == selectedNoteID }
-            ?? allActiveNotes.first { $0.id == selectedNoteID }
-            ?? trashedNotes.first { $0.id == selectedNoteID }
+        selectedNoteID.flatMap(latestNote)
+    }
+
+    /// 某篇笔记现在的状态：先看不限频的全部笔记和废纸篓，都没有（比如刚新建、推送还没到）再看列表。
+    ///
+    /// 两边都有时是刚移进或移出废纸篓、另一边还没推来：恢复会更新修改时间，所以取修改时间新的；
+    /// 移到废纸篓不改修改时间，一样新时取废纸篓里的
+    func latestNote(_ id: NoteID) -> Note? {
+        switch (activeByID[id], trashedByID[id]) {
+        case let (active?, trashed?): active.updatedAt > trashed.updatedAt ? active : trashed
+        case let (active?, nil): active
+        case let (nil, trashed?): trashed
+        case (nil, nil): listNotesByID[id]
+        }
     }
 
     var selectedBlocks: [Block] {
@@ -143,7 +226,7 @@ final class AppShellModel {
         return blocksState?.noteID != selectedNoteID
     }
 
-    var pinnedCount: Int { allActiveNotes.count { $0.isPinned } }
+    var pinnedCount: Int { counts.pinned }
 
     var navigationTitle: String {
         switch activeDestination {
@@ -166,66 +249,102 @@ final class AppShellModel {
         return build(parentID: nil)
     }
 
+    /// 标签树：存储层的篇数里每个标签都有键，包括只作为上级出现的（只有“工作/项目a”时也有“工作”）
     var tagTree: [TagNode] {
-        var allPaths: Set<String> = []
-        for note in allActiveNotes {
-            for tag in note.tags {
-                let parts = tag.split(separator: "/").map(String.init)
-                for index in parts.indices {
-                    allPaths.insert(parts[0...index].joined(separator: "/"))
-                }
-            }
+        let children = Dictionary(grouping: counts.tags.keys) { path -> String? in
+            path.lastIndex(of: "/").map { String(path[..<$0]) }
         }
         func build(prefix: String?) -> [TagNode] {
-            let candidates = allPaths.filter { path in
-                if let prefix {
-                    guard path.hasPrefix(prefix + "/") else { return false }
-                    return !path.dropFirst(prefix.count + 1).contains("/")
+            (children[prefix] ?? [])
+                .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+                .map { path in
+                    let name = path.split(separator: "/").last.map(String.init) ?? path
+                    let sub = build(prefix: path)
+                    return TagNode(
+                        id: path, name: name, count: counts.tags[path, default: 0], children: sub.isEmpty ? nil : sub)
                 }
-                return !path.contains("/")
-            }.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
-
-            return candidates.map { path in
-                let name = path.split(separator: "/").last.map(String.init) ?? path
-                let count = allActiveNotes.count { note in
-                    note.tags.contains { Tag.tag($0, isWithin: path) }
-                }
-                let sub = build(prefix: path)
-                return TagNode(id: path, name: name, count: count, children: sub.isEmpty ? nil : sub)
-            }
         }
         return build(prefix: nil)
     }
 
+    /// 侧栏要显示的全部内容。篇数用存储层算好的（`counts`）。
+    var sidebarSnapshot: SidebarSnapshot {
+        func notebookNodes(_ nodes: [NotebookNode]) -> [SidebarSnapshot.Node] {
+            nodes.map { node in
+                let isInbox = node.notebook.parentID == nil && node.notebook.name == DefaultNotebook.inboxName
+                return SidebarSnapshot.Node(
+                    destination: .notebook(node.id),
+                    title: node.notebook.name,
+                    symbol: isInbox ? "tray" : "folder",
+                    count: noteCount(in: node.id),
+                    children: notebookNodes(node.children ?? [])
+                )
+            }
+        }
+        func tagNodes(_ nodes: [TagNode]) -> [SidebarSnapshot.Node] {
+            nodes.map { node in
+                SidebarSnapshot.Node(
+                    destination: .tag(node.id), title: node.name, symbol: nil, count: node.count,
+                    children: tagNodes(node.children ?? []))
+            }
+        }
+        return SidebarSnapshot(
+            allCount: counts.all,
+            pinnedCount: counts.pinned,
+            trashCount: counts.trash,
+            notebooks: notebookNodes(notebookTree),
+            tags: tagNodes(tagTree)
+        )
+    }
+
+    /// 卡片和标题框显示的标题：还没存上的草稿、刚存好的标题，都没有时是 `note` 自己的
     func displayTitle(for note: Note) -> String {
-        pendingTitleDrafts[note.id] ?? note.title
+        pendingTitleDrafts[note.id] ?? savedTitles[note.id]?.title ?? note.title
     }
 
     func notebookName(for id: NotebookID) -> String? {
         notebooks.first { $0.id == id }?.name
     }
 
+    /// 笔记本的完整路径：“工作 / 项目 A”
+    func notebookPath(for id: NotebookID) -> String {
+        let byID = Dictionary(notebooks.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var names: [String] = []
+        var visited: Set<NotebookID> = []
+        var current: NotebookID? = id
+        while let currentID = current, visited.insert(currentID).inserted, let notebook = byID[currentID] {
+            names.append(notebook.name)
+            current = notebook.parentID
+        }
+        return names.reversed().joined(separator: " / ")
+    }
+
     func noteTitle(for id: NoteID) -> String {
-        let title =
-            pendingTitleDrafts[id]
-            ?? allActiveNotes.first { $0.id == id }?.title
-            ?? trashedNotes.first { $0.id == id }?.title
-            ?? ""
+        let title = pendingTitleDrafts[id] ?? savedTitles[id]?.title ?? latestNote(id)?.title ?? ""
         return title.isEmpty ? "未命名笔记" : title
     }
 
+    /// 笔记本的篇数，含子笔记本里的
     func noteCount(in notebookID: NotebookID) -> Int {
-        var ids: Set<NotebookID> = [notebookID]
-        var frontier: Set<NotebookID> = [notebookID]
-        while !frontier.isEmpty {
-            let children = notebooks.filter { $0.parentID.map(frontier.contains) == true }.map(\.id)
-            frontier = Set(children).subtracting(ids)
-            ids.formUnion(frontier)
-        }
-        return allActiveNotes.count { ids.contains($0.notebookID) }
+        counts.notebooks[notebookID, default: 0]
     }
 
     // MARK: 数据加载与订阅
+
+    /// 首次启动：建好收件箱和欢迎笔记并选中（docs/04 第 5.10 节）
+    func prepareFirstLaunchIfNeeded(defaults: UserDefaults = .standard) async {
+        do {
+            guard
+                let welcome = try await FirstLaunch.prepareIfNeeded(
+                    repository: dependencies.repository, defaults: defaults)
+            else { return }
+            await loadNotebooks()
+            selection = .all
+            selectedNoteID = welcome.id
+        } catch {
+            errorMessage = "欢迎笔记没建成：\(error.localizedDescription)。不影响使用，按 ⌘N 可以新建笔记。"
+        }
+    }
 
     func loadNotebooks() async {
         await perform("加载笔记本") {
@@ -252,6 +371,44 @@ final class AppShellModel {
         }
     }
 
+    func observeCounts() async {
+        for await latest in dependencies.repository.observeNoteCounts() {
+            guard !Task.isCancelled else { return }
+            hasCounts = true
+            if counts != latest {
+                counts = latest
+                fallBackFromMissingTag()
+            }
+        }
+    }
+
+    /// 侧栏选中的标签已经没有笔记了（比如唯一带它的笔记移到了废纸篓），侧栏里就没有这一行，
+    /// 高亮和列表会对不上：退到还在的上级标签，都不在就退到全部笔记
+    private func fallBackFromMissingTag() {
+        guard hasCounts, case .tag(var tag) = selection, counts.tags[tag] == nil else { return }
+        while let slash = tag.lastIndex(of: "/") {
+            tag = String(tag[..<slash])
+            if counts.tags[tag] != nil {
+                selection = .tag(tag)
+                return
+            }
+        }
+        selection = .all
+    }
+
+    /// 刚存好的标题，列表和全部笔记都跟上了就清掉：那边的标题一样了，或者修改时间不早于存的时候
+    /// （存好以后别处又改了）。哪边没有这篇也算跟上了（不在这个范围里、已经永久删除）
+    private func pruneSavedTitles() {
+        guard !savedTitles.isEmpty else { return }
+        for (id, saved) in savedTitles {
+            func caughtUp(_ note: Note?) -> Bool {
+                note.map { $0.title == saved.title || $0.updatedAt >= saved.savedAt } ?? true
+            }
+            let stored = activeByID[id] ?? trashedByID[id]
+            if caughtUp(listNotesByID[id]), caughtUp(stored) { savedTitles[id] = nil }
+        }
+    }
+
     func observeCurrentList() async {
         listQueryGeneration &+= 1
         let generation = listQueryGeneration
@@ -271,10 +428,13 @@ final class AppShellModel {
         }
         lastQueriedSearchText = trimmed
 
-        for await latest in dependencies.repository.observeNotes(query) {
+        var selectionChangedWhileWaiting = false
+        for await latest in dependencies.repository.observeListItems(query) {
             guard isCurrent() else { return }
+            let keepsSelection = selectionChangedWhileWaiting
+            selectionChangedWhileWaiting = false
             if trimmed.isEmpty {
-                applyListResult(notes: latest, snippets: [:], error: nil)
+                applyListResult(items: latest, snippets: [:], error: nil, keepsSelection: keepsSelection)
             } else {
                 do {
                     let searchQuery = SearchQuery(trimmed, scope: query.scope, kinds: query.kinds)
@@ -289,11 +449,26 @@ final class AppShellModel {
                         if hit.source != .title, snippets[hit.noteID] == nil { snippets[hit.noteID] = hit.snippet }
                     }
                     let byID = Dictionary(uniqueKeysWithValues: latest.map { ($0.id, $0) })
-                    applyListResult(notes: orderedIDs.compactMap { byID[$0] }, snippets: snippets, error: nil)
+                    applyListResult(
+                        items: orderedIDs.compactMap { byID[$0] }, snippets: snippets, error: nil,
+                        keepsSelection: keepsSelection)
                 } catch {
                     guard isCurrent() else { return }
-                    applyListResult(notes: [], snippets: [:], error: "搜索失败：\(error.localizedDescription)")
+                    applyListResult(
+                        items: [], snippets: [:], error: "搜索失败：\(error.localizedDescription)",
+                        keepsSelection: keepsSelection)
                 }
+            }
+            // 笔记多的时候限制刷新频率。存储层每次保存都重查全部卡片，编辑器自动保存会一直触发；
+            // 主线程每次要重算全部卡片、和表格里的逐行比对（1 万篇 Debug 约 40 ms）。刷完等一会儿再取下一个，
+            // 这期间的变化 AsyncStream 只留最新的一次，所以不会漏，最多晚 `listRefreshInterval` 显示
+            if latest.count >= listRefreshThrottleCount {
+                let selectedBefore = selectedNoteID
+                try? await Task.sleep(for: listRefreshInterval)
+                // 等的时候选中变了（比如新建了一篇）：AsyncStream 里留着的可能是那之前的结果，还没有这篇
+                // （存储层的推送是异步的，写完返回时新结果不一定已经到了）。下一次刷新不要因为列表里找不到它
+                // 就把选中挪走，再下一次就是新结果了
+                selectionChangedWhileWaiting = selectedNoteID != selectedBefore
             }
         }
     }
@@ -319,14 +494,116 @@ final class AppShellModel {
         backlinksState = NoteBacklinksState(noteID: targetID, backlinks: hits)
     }
 
-    private func applyListResult(notes newNotes: [Note], snippets: [NoteID: String], error: String?) {
+    /// - Parameter keepsSelection: 列表里找不到选中的笔记时也不挪走选中（这次的结果可能比选中旧）
+    private func applyListResult(
+        items: [NoteListItem], snippets: [NoteID: String], error: String?, keepsSelection: Bool = false
+    ) {
+        let newNotes = items.map(\.note)
         searchSnippets = snippets
+        previews = Dictionary(items.map { ($0.id, $0.preview) }, uniquingKeysWith: { first, _ in first })
         notes = newNotes
         if let error { errorMessage = error }
-        if let current = selectedNoteID, newNotes.contains(where: { $0.id == current }) {
+        let visible = Set(newNotes.map(\.id))
+        if !selectedNoteIDs.isSubset(of: visible) { selectedNoteIDs.formIntersection(visible) }
+        if let current = selectedNoteID, visible.contains(current) {
+            selectedNoteIDs.insert(current)
             return
         }
+        if keepsSelection, selectedNoteID != nil { return }
         selectedNoteID = newNotes.first?.id
+    }
+
+    // MARK: 列表
+
+    /// 列表里选中变了（点击、⌘ 点、⇧ 点、上下键）
+    func selectNotes(_ ids: Set<NoteID>, primary: NoteID?) {
+        selectedNoteIDs = ids
+        let primary = primary.flatMap { ids.contains($0) ? $0 : nil } ?? notes.first { ids.contains($0.id) }?.id
+        if selectedNoteID != primary { selectedNoteID = primary }
+    }
+
+    /// 选中的笔记，按列表里的顺序；状态是现在的（`latestNote`）。列表还没跟上的（刚新建的）排在最后
+    var selectedNotes: [Note] {
+        guard !selectedNoteIDs.isEmpty else { return [] }
+        var remaining = selectedNoteIDs
+        var result: [Note] = []
+        for note in notes where remaining.remove(note.id) != nil {
+            result.append(latestNote(note.id) ?? note)
+        }
+        result += remaining.compactMap(latestNote)
+        return result
+    }
+
+    /// 有没有选中的笔记（“更多”菜单可不可以点）。不用排顺序，比 `selectedNotes` 快
+    var hasSelectedNotes: Bool {
+        selectedNoteIDs.contains { latestNote($0) != nil }
+    }
+
+    /// 列表的行：分组标题和卡片（docs/04 第 2 节）。
+    ///
+    /// - 按修改时间、创建时间排：“置顶 / 今天 / 本周 / 更早”。
+    /// - 按标题排：有置顶时分“置顶”和“笔记”两组。
+    /// - 搜索结果按相关程度排、废纸篓按删除时间排，都不分组。
+    func listRows(now: Date, calendar: Calendar = .current) -> [NoteListRow] {
+        let isSearching = !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let inTrash = activeDestination == .trash
+        let notebookNames = Dictionary(notebooks.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
+        let startOfToday = calendar.startOfDay(for: now)
+        let startOfWeek = calendar.dateInterval(of: .weekOfYear, for: now)?.start ?? startOfToday
+        let showsPinnedGroup = !inTrash && activeDestination != .pinned
+
+        var rows: [NoteListRow] = []
+        rows.reserveCapacity(notes.count + 4)
+        var currentGroup: String?
+        for note in notes {
+            let date: Date =
+                if inTrash { note.deletedAt ?? note.updatedAt } else if sort == .createdDescending {
+                    note.createdAt
+                } else { note.updatedAt }
+            if !isSearching, !inTrash {
+                let group: String
+                if showsPinnedGroup, note.isPinned {
+                    group = "置顶"
+                } else if sort == .titleAscending {
+                    group = "笔记"
+                } else if date >= startOfToday {
+                    group = "今天"
+                } else if date >= startOfWeek {
+                    group = "本周"
+                } else {
+                    group = "更早"
+                }
+                if group != currentGroup {
+                    // 按标题排又没有置顶时不需要“笔记”这个标题
+                    if !(group == "笔记" && currentGroup == nil) { rows.append(.header(group)) }
+                    currentGroup = group
+                }
+            }
+            let preview = previews[note.id] ?? .empty
+            rows.append(
+                .note(
+                    NoteCardContent(
+                        note: note, title: displayTitle(for: note), notebookName: notebookNames[note.notebookID],
+                        snippet: searchSnippets[note.id] ?? Self.cardSnippet(note: note, preview: preview),
+                        thumbnail: Self.cardThumbnail(note: note, preview: preview), date: date)))
+        }
+        return rows
+    }
+
+    /// 卡片上的摘要（docs/04 第 2 节）：文字笔记是正文开头；手写、白板只写类型；加密笔记看不到正文，写“已加密”
+    static func cardSnippet(note: Note, preview: NoteListPreview) -> String? {
+        if note.isLocked { return "已加密" }
+        switch note.kind {
+        case .document: return preview.summary.isEmpty ? nil : preview.summary
+        case .handwriting: return "手写"
+        case .whiteboard: return "白板"
+        }
+    }
+
+    /// 卡片右边的缩略图：第一张图片，没有图片时是手写画布。加密笔记的预览是空的，没有缩略图
+    static func cardThumbnail(note: Note, preview: NoteListPreview) -> NoteThumbnail? {
+        guard !note.isLocked, note.kind != .whiteboard else { return nil }
+        return preview.firstImage.map(NoteThumbnail.image) ?? preview.ink.map(NoteThumbnail.ink)
     }
 
     // MARK: 用户操作
@@ -390,7 +667,7 @@ final class AppShellModel {
 
     /// 记录已确认的标题草稿并启动归属模型的防抖保存；切换笔记不会取消该保存。
     func editTitle(of noteID: NoteID, to newTitle: String) {
-        guard !trashedNotes.contains(where: { $0.id == noteID }) else { return }
+        guard latestNote(noteID)?.isTrashed != true else { return }
         recordTitleDraft(newTitle, for: noteID)
         cancelTitleDebounce(for: noteID)
         let token = UUID()
@@ -408,10 +685,8 @@ final class AppShellModel {
 
     /// 立即提交已确认的标题（例如按下回车或失焦结束编辑时）。
     func commitTitle(of noteID: NoteID, to newTitle: String) async {
-        guard !trashedNotes.contains(where: { $0.id == noteID }) else { return }
-        if pendingTitleDrafts[noteID] == nil,
-            allActiveNotes.first(where: { $0.id == noteID })?.title == newTitle
-        {
+        guard latestNote(noteID)?.isTrashed != true else { return }
+        if pendingTitleDrafts[noteID] == nil, (savedTitles[noteID]?.title ?? latestNote(noteID)?.title) == newTitle {
             return
         }
         recordTitleDraft(newTitle, for: noteID)
@@ -482,28 +757,158 @@ final class AppShellModel {
     }
 
     func moveToTrash(_ noteID: NoteID) async {
-        cancelTitleDebounce(for: noteID)
-        await enqueueNoteActionTask(for: noteID, label: "移至废纸篓") { [self] in
-            // 若有待写标题草稿，先保存标题；保存失败则中止移入废纸篓并保留草稿
-            try await persistPendingTitleIfNeeded(for: noteID)
-            try await dependencies.repository.moveToTrash(noteID)
-        }.value
+        await moveToTrash([noteID])
     }
 
     func restore(_ noteID: NoteID) async {
-        await enqueueNoteActionTask(for: noteID, label: "恢复笔记") { [self] in
-            try await dependencies.repository.restore(noteID)
-            try await persistPendingTitleIfNeeded(for: noteID)
-        }.value
+        await restore([noteID])
     }
 
     func deletePermanently(_ noteID: NoteID) async {
-        cancelTitleDebounce(for: noteID)
-        pendingTitleDrafts[noteID] = nil
-        titleDraftRevisions[noteID] = nil
-        await enqueueNoteActionTask(for: noteID, label: "永久删除") { [dependencies] in
-            try await dependencies.repository.deletePermanently(noteID)
-        }.value
+        await deletePermanently([noteID])
+    }
+
+    // MARK: 对选中的几篇笔记一起操作
+
+    /// 置顶 / 取消置顶选中的笔记
+    func togglePinForSelection() async {
+        await togglePin(selectedNotes.map(\.id))
+    }
+
+    /// 置顶 / 取消置顶：里面有没置顶的就全部置顶，否则全部取消
+    func togglePin(_ ids: [NoteID]) async {
+        let targets = notes(withIDs: ids).filter { !$0.isTrashed }
+        guard !targets.isEmpty else { return }
+        await setPinned(targets.map(\.id), pinned: !targets.allSatisfy(\.isPinned))
+    }
+
+    /// 这几篇里有没有没置顶的（菜单写“置顶”还是“取消置顶”）
+    func shouldPin(_ ids: [NoteID]) -> Bool {
+        !notes(withIDs: ids).allSatisfy(\.isPinned)
+    }
+
+    /// 这几篇笔记现在的状态
+    private func notes(withIDs ids: [NoteID]) -> [Note] {
+        ids.compactMap(latestNote)
+    }
+
+    func setPinned(_ ids: [NoteID], pinned: Bool) async {
+        let tasks = ids.map { id in
+            enqueueNoteMutationTask(for: id, label: pinned ? "置顶" : "取消置顶") { latest in
+                guard latest.isPinned != pinned else { return false }
+                latest.isPinned = pinned
+                return true
+            }
+        }
+        for task in tasks { await task.value }
+    }
+
+    func moveSelectionToTrash() async {
+        await moveToTrashFromList(selectedNotes.filter { !$0.isTrashed }.map(\.id))
+    }
+
+    /// 从列表移到废纸篓。动到选中的笔记时先把选中挪到下一篇（像访达、备忘录那样），列表刷新时不会跳回第一篇
+    func moveToTrashFromList(_ ids: [NoteID]) async {
+        guard !ids.isEmpty else { return }
+        selectNeighborIfNeeded(excluding: Set(ids))
+        await moveToTrash(ids)
+    }
+
+    func moveToTrash(_ ids: [NoteID]) async {
+        let tasks = ids.map { id in
+            cancelTitleDebounce(for: id)
+            leavingList.insert(id)
+            return enqueueNoteActionTask(for: id, label: "移到废纸篓") { [self] in
+                try await leavingListUnlessFailed(id) {
+                    // 若有待写标题草稿，先保存标题；保存失败则中止移入废纸篓并保留草稿
+                    try await persistPendingTitleIfNeeded(for: id)
+                    try await dependencies.repository.moveToTrash(id)
+                }
+            }
+        }
+        for task in tasks { await task.value }
+    }
+
+    func restoreSelection() async {
+        await restoreFromList(selectedNotes.filter(\.isTrashed).map(\.id))
+    }
+
+    func restoreFromList(_ ids: [NoteID]) async {
+        guard !ids.isEmpty else { return }
+        selectNeighborIfNeeded(excluding: Set(ids))
+        await restore(ids)
+    }
+
+    /// 弹窗确认永久删除（废纸篓里的笔记）
+    func requestPermanentDelete(_ ids: [NoteID]) {
+        pendingPermanentDelete = notes(withIDs: ids).filter(\.isTrashed)
+    }
+
+    func restore(_ ids: [NoteID]) async {
+        let tasks = ids.map { id in
+            leavingList.insert(id)
+            return enqueueNoteActionTask(for: id, label: "恢复笔记") { [self] in
+                try await leavingListUnlessFailed(id) { try await dependencies.repository.restore(id) }
+                try await persistPendingTitleIfNeeded(for: id)
+            }
+        }
+        for task in tasks { await task.value }
+    }
+
+    /// 弹窗确认后永久删除（废纸篓里的笔记）
+    func deletePermanentlyFromList(_ ids: [NoteID]) async {
+        pendingPermanentDelete = []
+        guard !ids.isEmpty else { return }
+        selectNeighborIfNeeded(excluding: Set(ids))
+        await deletePermanently(ids)
+    }
+
+    func deletePermanently(_ ids: [NoteID]) async {
+        let tasks = ids.map { id in
+            cancelTitleDebounce(for: id)
+            leavingList.insert(id)
+            return enqueueNoteActionTask(for: id, label: "永久删除") { [self] in
+                try await leavingListUnlessFailed(id) {
+                    // 唯一不能撤销的操作：真正删之前再读一次，已经不在废纸篓里（比如排队时被恢复了）就不删
+                    guard let latest = try await dependencies.repository.note(id), latest.isTrashed else {
+                        leavingList.remove(id)
+                        return
+                    }
+                    try await dependencies.repository.deletePermanently(id)
+                    pendingTitleDrafts[id] = nil
+                    titleDraftRevisions[id] = nil
+                    savedTitles[id] = nil
+                }
+            }
+        }
+        for task in tasks { await task.value }
+    }
+
+    /// 把笔记移出列表的操作：失败时笔记还在列表里，不再当成“正在移出”
+    private func leavingListUnlessFailed(_ id: NoteID, _ work: () async throws -> Void) async throws {
+        do {
+            try await work()
+        } catch {
+            leavingList.remove(id)
+            throw error
+        }
+    }
+
+    /// 要动的笔记里有选中的：改选列表里它们之后的第一篇，后面没有就选前面最近的一篇。
+    ///
+    /// 列表有限频，可能还留着刚移走的笔记（连按 ⌫ 时上一篇还在列表里）：正在移出列表的、
+    /// 现在已经不属于这个范围的（不在废纸篓里却在废纸篓列表里，或者反过来）都跳过
+    private func selectNeighborIfNeeded(excluding excluded: Set<NoteID>) {
+        guard !selectedNoteIDs.isDisjoint(with: excluded),
+            let lastIndex = notes.lastIndex(where: { excluded.contains($0.id) })
+        else { return }
+        let inTrash = activeDestination == .trash
+        func canSelect(_ note: Note) -> Bool {
+            !excluded.contains(note.id) && !leavingList.contains(note.id) && latestNote(note.id)?.isTrashed == inTrash
+        }
+        let next = notes[(lastIndex + 1)...].first(where: canSelect) ?? notes[..<lastIndex].last(where: canSelect)
+        selectedNoteIDs = next.map { [$0.id] } ?? []
+        selectedNoteID = next?.id
     }
 
     func toggleTodo(_ block: Block) async {
@@ -525,9 +930,7 @@ final class AppShellModel {
 
     /// 将编辑器产生的增量块变更排入对应笔记的串行写入队列，保证切笔记或并发改标题时不丢内容。
     func applyBlockChanges(_ changeSet: BlockChangeSet, to noteID: NoteID) {
-        guard !changeSet.isEmpty,
-            !trashedNotes.contains(where: { $0.id == noteID })
-        else { return }
+        guard !changeSet.isEmpty, latestNote(noteID)?.isTrashed != true else { return }
         enqueueNoteActionTask(for: noteID, label: "保存正文") { [self] in
             guard let latestNote = try await dependencies.repository.note(noteID),
                 !latestNote.isTrashed
@@ -556,7 +959,7 @@ final class AppShellModel {
     }
 
     func navigateToNote(_ id: NoteID) {
-        if !notes.contains(where: { $0.id == id }) {
+        if listNotesByID[id] == nil {
             selection = .all
             kindFilter = nil
             searchText = ""
@@ -583,6 +986,8 @@ final class AppShellModel {
         else {
             return
         }
+        // 在写之前取时间：存储层写进去的修改时间不会早于它，`pruneSavedTitles` 据此判断列表跟上了没有
+        let savedAt = Date.now
         guard var latest = try await dependencies.repository.note(noteID) else {
             if titleDraftRevisions[noteID] == targetRevision {
                 pendingTitleDrafts[noteID] = nil
@@ -591,16 +996,15 @@ final class AppShellModel {
             return
         }
         guard !latest.isTrashed else { return }
-        if latest.title == targetTitle {
-            if titleDraftRevisions[noteID] == targetRevision {
-                pendingTitleDrafts[noteID] = nil
-            }
-            return
+        if latest.title != targetTitle {
+            latest.title = targetTitle
+            try await dependencies.repository.update(latest)
         }
-        latest.title = targetTitle
-        try await dependencies.repository.update(latest)
         if titleDraftRevisions[noteID] == targetRevision {
+            // 草稿清掉以后标题框和卡片显示刚存好的，不退回列表里的旧标题（列表可能还没跟上）
+            savedTitles[noteID] = SavedTitle(title: targetTitle, savedAt: savedAt)
             pendingTitleDrafts[noteID] = nil
+            pruneSavedTitles()
         }
     }
 
@@ -633,7 +1037,8 @@ final class AppShellModel {
         let task = Task { @MainActor [weak self] in
             await previous?.value
             guard let self else { return }
-            if await !self.perform(label, action) {
+            if await !self.perform(label, reportsAsAlert: !SaveFailure.isBackgroundSave(label), noteID: noteID, action)
+            {
                 self.failedWriteCount &+= 1
                 self.onWriteFailed?(self)
             }
@@ -645,14 +1050,25 @@ final class AppShellModel {
         return task
     }
 
-    /// - Returns: 成功时为 true；失败时设置 `errorMessage` 并返回 false。
+    /// - Parameters:
+    ///   - reportsAsAlert: false 表示后台保存，失败时显示横幅（`saveFailure`），不弹窗打断打字。
+    ///   - noteID: 后台保存的是哪篇笔记，横幅上要说清楚（失败时可能已经切到别的笔记了）
+    /// - Returns: 成功时为 true；失败时设置 `errorMessage` 或 `saveFailure` 并返回 false。
     @discardableResult
-    private func perform(_ label: String, _ work: () async throws -> Void) async -> Bool {
+    private func perform(
+        _ label: String, reportsAsAlert: Bool = true, noteID: NoteID? = nil, _ work: () async throws -> Void
+    ) async -> Bool {
         do {
             try await work()
             return true
         } catch {
-            errorMessage = "\(label)失败：\(error.localizedDescription)"
+            if reportsAsAlert {
+                errorMessage = "\(label)失败：\(error.localizedDescription)"
+            } else {
+                let note = noteID.map { SaveFailure.FailedNote(id: $0, title: noteTitle(for: $0)) }
+                saveFailure = SaveFailure(
+                    label: label, reason: error.localizedDescription, note: note, existing: saveFailure)
+            }
             return false
         }
     }
@@ -664,6 +1080,93 @@ final class AppShellModel {
         if resolved.created { await loadNotebooks() }
         return resolved.id
     }
+}
+
+/// 交给编辑区去做的事
+enum EditorCommand: Equatable {
+    /// 键盘焦点交给正文（列表里按 ↩）
+    case focus
+    /// 在当前笔记里查找（⌘F）
+    case find
+    /// 选文件插入图片（⇧⌘I、工具栏“插入图片”）
+    case insertImage
+    /// 调试菜单：插入一张生成的示例图片
+    case insertSampleImage
+}
+
+/// 刚存好的标题和存的时间（见 `AppShellModel.savedTitles`）
+struct SavedTitle: Equatable {
+    let title: String
+    let savedAt: Date
+}
+
+struct EditorCommandRequest: Equatable {
+    let id: UInt64
+    let command: EditorCommand
+}
+
+/// 后台保存失败（正文、标题），编辑区顶上横幅显示。只写确实成立的：
+/// 标题草稿还在内存里，点“重试”会再存一次；正文写失败后要等 C-17 才能补写，所以只提醒用户先留一份。
+struct SaveFailure: Equatable {
+    struct FailedNote: Equatable {
+        let id: NoteID
+        /// 出错时的标题
+        let title: String
+    }
+
+    /// 有没有正文没存上
+    var bodyFailed: Bool
+    /// 有没有标题没存上
+    var titleFailed: Bool
+    var reason: String
+    /// 正文没存上的笔记，按出错先后
+    var bodyNotes: [FailedNote] = []
+    /// 标题没存上的笔记，按出错先后
+    var titleNotes: [FailedNote] = []
+
+    static let bodyLabel = "保存正文"
+    static let titleLabel = "更新标题"
+
+    static func isBackgroundSave(_ label: String) -> Bool {
+        label == bodyLabel || label == titleLabel
+    }
+
+    init(label: String, reason: String, note: FailedNote? = nil, existing: SaveFailure?) {
+        bodyFailed = (existing?.bodyFailed ?? false) || label == Self.bodyLabel
+        titleFailed = (existing?.titleFailed ?? false) || label == Self.titleLabel
+        self.reason = reason
+        bodyNotes = existing?.bodyNotes ?? []
+        titleNotes = existing?.titleNotes ?? []
+        if let note {
+            if label == Self.bodyLabel, !bodyNotes.contains(where: { $0.id == note.id }) { bodyNotes.append(note) }
+            if label == Self.titleLabel, !titleNotes.contains(where: { $0.id == note.id }) { titleNotes.append(note) }
+        }
+    }
+
+    /// 横幅上的话。`currentNoteID` 是编辑区现在显示的笔记：正文没存上的只有它时，改动还在编辑器里，
+    /// 提醒先复制一份；没存上的是别的笔记时，切走以后编辑器已经换成库里的内容，那些改动看不到了，不能说“还看得到”
+    func message(currentNoteID: NoteID?) -> String {
+        let reason = reason.trimmingCharacters(in: CharacterSet(charactersIn: "。. "))
+        if bodyFailed {
+            let others = bodyNotes.filter { $0.id != currentNoteID }
+            if others.isEmpty {
+                return "最近的修改没存上：\(reason)。窗口里还看得到，先复制一份留着，不要关掉这篇笔记。"
+            }
+            return "\(Self.names(others))最近的修改没存上：\(reason)。切回去看看少了哪些，需要的话重新写一下。"
+        }
+        let others = titleNotes.filter { $0.id != currentNoteID }
+        let what = others.isEmpty ? "标题的修改" : "\(Self.names(others))的标题"
+        return "\(what)还没存上：\(reason)。内容还在，可以点“重试”再存一次。"
+    }
+
+    /// “周会纪要”“下周计划”等 3 篇笔记
+    private static func names(_ notes: [FailedNote]) -> String {
+        let quoted = notes.prefix(2).map { "“\($0.title.isEmpty ? "未命名笔记" : $0.title)”" }.joined()
+        return notes.count > 2 ? "\(quoted)等 \(notes.count) 篇笔记" : "笔记\(quoted)"
+    }
+
+    /// 只有标题没存上时能重试（草稿还在）
+    var canRetry: Bool { !bodyFailed }
 }
 
 /// 默认笔记本。新建笔记时侧栏没选笔记本就放进它；以后恢复笔记时原笔记本已经删了（C-16）、

@@ -4,36 +4,45 @@ import NoteStore
 import SwiftUI
 
 /// 笔记库打不开时，整个窗口显示这一页并停在这里（docs/04 第 5.11 节）。
-/// App 不会新建空库，用户只能复制错误信息、去访达里看看，或者退出。样式之后由 C-11 统一。
+/// App 不会新建空库，用户只能复制错误信息、去访达里看看，或者退出。
 struct LibraryErrorView: View {
     let error: NoteLibraryOpenError
 
     var body: some View {
-        VStack(spacing: NoteSpacing.lg) {
+        VStack(spacing: NoteSpacing.md) {
             Image(systemName: "exclamationmark.triangle")
-                .font(NoteFont.title.font)
+                .resizable()
+                .scaledToFit()
+                .fontWeight(.light)
+                .frame(width: 34, height: 30)
                 .foregroundStyle(NoteColor.danger)
                 .accessibilityHidden(true)
 
             Text(title)
-                .font(NoteFont.title.font)
+                .font(NoteFont.pageTitle.font)
                 .foregroundStyle(NoteColor.primaryText)
+                .padding(.top, NoteSpacing.xs)
 
             Text(message)
                 .font(NoteFont.body.font)
                 .foregroundStyle(NoteColor.secondaryText)
                 .multilineTextAlignment(.center)
+                .lineSpacing(NoteSpacing.xxs)
                 .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: 440)
 
+            // 文件路径和错误信息：等宽字，可以选中复制
             Text(details)
-                .font(NoteFont.monospaced.font)
+                .font(NoteFont.caption.font.monospaced())
                 .foregroundStyle(NoteColor.secondaryText)
                 .multilineTextAlignment(.center)
+                .lineSpacing(NoteSpacing.xxs)
                 .textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(NoteSpacing.md)
-                .frame(maxWidth: .infinity)
-                .background(NoteColor.cardBackground, in: RoundedRectangle(cornerRadius: NoteRadius.large))
+                .frame(maxWidth: 460)
+                .background(NoteColor.codeBackground, in: RoundedRectangle(cornerRadius: NoteRadius.medium))
+                .padding(.vertical, NoteSpacing.xs)
 
             HStack(spacing: NoteSpacing.md) {
                 Button("复制错误信息") {
@@ -47,13 +56,14 @@ struct LibraryErrorView: View {
                     NSApp.terminate(nil)
                 }
                 .buttonStyle(.borderedProminent)
+                .noteFillTint()
                 .keyboardShortcut(.defaultAction)
             }
             .controlSize(.large)
         }
-        .frame(maxWidth: 520)
         .padding(NoteSpacing.xxl)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(NoteColor.contentBackground)
     }
 
     private var title: String {

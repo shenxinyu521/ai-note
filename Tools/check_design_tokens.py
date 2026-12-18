@@ -7,6 +7,10 @@
 SwiftUI 和 AppKit 的写法都查：AppKit 里颜色取 `NoteColor.<名字>.nsColor`（图层用 `cgColor(in:)`），
 字体取 `NoteFont.<名字>.nsFont`。`NSColor`、`NSFont` 当类型名用（参数、返回值的类型）不算写死。
 
+另外检查固定强调色（docs/04 第 3.2 节）：突出按钮（`.borderedProminent`、`.glassProminent`）、开关和勾选框
+（`Toggle`）、分段控件（`.segmented`）把 tint 当填充色，上面放白字，深色下要用更深的 `accentFill`，
+所以这些控件后面几行之内要带 `.noteFillTint()`。
+
 不检查的：`spacing: 0`，栏宽、窗口最小尺寸、`equalToConstant:` 这类布局尺寸，
 自己画的图形的几何尺寸（圆点半径、对勾路径、线宽），SF Symbols 图标名。
 存在数据里的颜色（笔迹颜色、高亮的颜色名）是用户数据，不是界面样式，在行尾标上例外。
@@ -90,11 +94,19 @@ RULES = [
 ]
 
 
+# 把 tint 当填充色的控件，要带 noteFillTint()
+FILL_CONTROLS = re.compile(r"\.borderedProminent\b|\.glassProminent\b|\bToggle\s*[({]|\.segmented\b")
+FILL_TINT = ".noteFillTint()"
+# 控件所在行和后面几行之内要出现 noteFillTint()（修饰写在控件后面，标签闭包可能占几行）
+FILL_TINT_WINDOW = 12
+
+
 def main() -> int:
     errors = []
     for source in SOURCES:
         for file in sorted(source.rglob("*.swift")):
-            for lineno, line in enumerate(file.read_text(encoding="utf-8").splitlines(), 1):
+            lines = file.read_text(encoding="utf-8").splitlines()
+            for lineno, line in enumerate(lines, 1):
                 code = line.strip()
                 if code.startswith("//") or ALLOW_MARK in line:
                     continue
@@ -103,6 +115,14 @@ def main() -> int:
                     if pattern.search(code):
                         errors.append(f"{file.relative_to(ROOT)}:{lineno}：{message}\n    {code}")
                         break  # 一行只报第一条
+                else:
+                    if FILL_CONTROLS.search(code):
+                        window = lines[lineno - 1 : lineno - 1 + FILL_TINT_WINDOW]
+                        if not any(FILL_TINT in later for later in window):
+                            errors.append(
+                                f"{file.relative_to(ROOT)}:{lineno}：突出按钮、开关、勾选框、分段控件要加 "
+                                f".noteFillTint()（docs/04 第 3.2 节）\n    {code}"
+                            )
     names = "、".join(source.name for source in SOURCES)
     if errors:
         print(f"设计变量检查失败（{names}）：")

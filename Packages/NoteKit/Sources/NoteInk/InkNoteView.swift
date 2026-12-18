@@ -69,14 +69,19 @@ enum InkSampleDescription {
     }
 }
 
-/// 整页手写笔记：工具栏 + 画布 + 测量面板。
+/// 整页手写笔记：画布，开发用的工具条和测量面板。
 ///
 /// 只需要一个 `InkRef` 和共用的 `InkLibrary`。切换笔记时按 `drawingID` 重新加载；
 /// 正在写的一笔会先存进原来那份数据。
+///
+/// 撤销、重做走 ⌘Z / ⇧⌘Z。`showsDebugTools` 打开时才显示画布上方的工具条（撤销、重做、测量、
+/// 复制测量数据、清空统计）和测量面板，给 App 只在 Debug 编译里出现的“调试”菜单用（docs/04 第 5.7 节）。
+/// 保存失败的提示一直显示。
 public struct InkNoteView: View {
     public let inkRef: InkRef
     public let library: InkLibrary
     public let isEditable: Bool
+    public let showsDebugTools: Bool
 
     @State private var controller = InkCanvasController()
     @State private var loaded: LoadedInk?
@@ -84,17 +89,22 @@ public struct InkNoteView: View {
     @State private var status: InkCanvasStatus?
     @State private var showsMeasurements = false
 
-    public init(inkRef: InkRef, library: InkLibrary, isEditable: Bool = true) {
+    public init(inkRef: InkRef, library: InkLibrary, isEditable: Bool = true, showsDebugTools: Bool = false) {
         self.inkRef = inkRef
         self.library = library
         self.isEditable = isEditable
+        self.showsDebugTools = showsDebugTools
     }
 
     private var isReady: Bool { loaded?.drawingID == inkRef.drawingID }
 
     public var body: some View {
         VStack(alignment: .leading, spacing: NoteSpacing.md) {
-            toolbar
+            if showsDebugTools {
+                toolbar
+            } else if let error = library.lastSaveError {
+                saveErrorLabel(error)
+            }
             ZStack(alignment: .topTrailing) {
                 InkCanvasRepresentable(
                     loaded: loaded,
@@ -122,7 +132,7 @@ public struct InkNoteView: View {
                     }
                 }
 
-                if showsMeasurements, let status {
+                if showsDebugTools, showsMeasurements, let status {
                     measurementPanel(status)
                         .padding(NoteSpacing.sm)
                 }
@@ -177,6 +187,7 @@ public struct InkNoteView: View {
                     Label("测量", systemImage: "gauge.with.dots.needle.33percent")
                 }
                 .toggleStyle(.button)
+                .noteFillTint()
                 .help("显示书写延迟和输入设备读数")
                 Button {
                     let pasteboard = NSPasteboard.general
@@ -199,15 +210,19 @@ public struct InkNoteView: View {
             Spacer()
 
             if let error = library.lastSaveError {
-                Label(error, systemImage: "exclamationmark.triangle")
-                    .font(NoteFont.caption.font)
-                    .foregroundStyle(NoteColor.danger)
+                saveErrorLabel(error)
             } else if let status {
                 Text("\(status.strokeCount) 笔")
                     .font(NoteFont.caption.font.monospacedDigit())
                     .foregroundStyle(NoteColor.secondaryText)
             }
         }
+    }
+
+    private func saveErrorLabel(_ error: String) -> some View {
+        Label(error, systemImage: "exclamationmark.triangle")
+            .font(NoteFont.caption.font)
+            .foregroundStyle(NoteColor.danger)
     }
 
     private func measurementPanel(_ status: InkCanvasStatus) -> some View {
@@ -226,7 +241,7 @@ public struct InkNoteView: View {
                     .foregroundStyle(NoteColor.warning)
             }
         }
-        .font(NoteFont.captionSmall.font.monospacedDigit())
+        .font(NoteFont.caption.font.monospacedDigit())
         .padding(NoteSpacing.sm)
         .background(NoteMaterial.bar, in: RoundedRectangle(cornerRadius: NoteRadius.medium))
         .allowsHitTesting(false)
