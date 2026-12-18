@@ -1,13 +1,43 @@
 name: CI
 
+# 两个任务同时跑：包的检查和测试一个，App 的编译和测试一个，互不依赖。
+# 都需要带 macOS 26+ SDK 的 Xcode。仓库是公开的，不要换成 self-hosted runner：陌生人提的 PR 会在那台机器上跑代码。
+
 on:
   pull_request:
+    # 只改 Markdown 文件和 docs/ 的不跑（AGENTS.md 第 3 节第 5 条）。改动里只要有一个别的文件，照常跑。
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
   push:
     branches: [main]
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+
+# 同一个 PR 推了新提交，取消还没跑完的旧一次；main 上每次合并都跑完。
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  check:
-    # 需要带 macOS 26+ SDK 的 Xcode。仓库是公开的，不要换成 self-hosted runner：陌生人提的 PR 会在那台机器上跑代码。
+  package:
+    name: 依赖、格式和包测试
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: 选择最新的 Xcode
+        run: sudo xcode-select -s "$(ls -d /Applications/Xcode*.app | sort -V | tail -1)"
+      - name: 模块依赖检查
+        run: make check-deps
+      - name: 格式检查
+        run: make lint
+      - name: 单元测试
+        run: make test
+
+  app:
+    name: App 测试（含编译）
     runs-on: macos-latest
     timeout-minutes: 30
     steps:
@@ -16,11 +46,5 @@ jobs:
         run: sudo xcode-select -s "$(ls -d /Applications/Xcode*.app | sort -V | tail -1)"
       - name: 安装 XcodeGen
         run: brew install xcodegen
-      - name: 模块依赖检查
-        run: make check-deps
-      - name: 格式检查
-        run: make lint
-      - name: 单元测试
-        run: make test
       - name: App 测试（含编译）
         run: make test-app
