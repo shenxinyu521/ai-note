@@ -442,9 +442,11 @@ final class NoteTableView: NSTableView {
         if widthChanged { onWidthChange?() }
     }
 
+    private var windowObservers: [NSObjectProtocol] = []
+
     override func becomeFirstResponder() -> Bool {
         let accepted = super.becomeFirstResponder()
-        if accepted { onFocusChange?(true) }
+        if accepted { onFocusChange?(window?.isKeyWindow ?? false) }
         return accepted
     }
 
@@ -452,6 +454,27 @@ final class NoteTableView: NSTableView {
         let resigned = super.resignFirstResponder()
         if resigned { onFocusChange?(false) }
         return resigned
+    }
+
+    /// 列表是第一响应者、所在窗口又是 key window 时才算有焦点。弹出“新建笔记本”这类对话框时，
+    /// 对话框成了 key window，列表还是主窗口的第一响应者：这时 ⌘⌫ 要留给对话框里的文字框，
+    /// 不能让菜单里的“移到废纸篓”接走（菜单项只在列表有焦点时可用）
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        windowObservers.forEach(NotificationCenter.default.removeObserver)
+        windowObservers = []
+        guard let window else { return }
+        for name in [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification] {
+            windowObservers.append(
+                NotificationCenter.default.addObserver(forName: name, object: window, queue: .main) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.reportFocus() }
+                })
+        }
+    }
+
+    private func reportFocus() {
+        guard let window else { return }
+        onFocusChange?(window.isKeyWindow && window.firstResponder === self)
     }
 
     override func keyDown(with event: NSEvent) {

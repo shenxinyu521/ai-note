@@ -414,6 +414,24 @@ struct NoteListSelectionSyncTests {
         #expect(blank == IndexSet(integer: 2))
     }
 
+    @Test("窗口不是 key window 时列表不算有焦点：弹出对话框时 ⌘⌫ 留给对话框里的文字框，不移走笔记")
+    func listFocusNeedsKeyWindow() {
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 300, height: 300), styleMask: [.titled], backing: .buffered,
+            defer: true)
+        window.isReleasedWhenClosed = false
+        let table = NoteTableView()
+        window.contentView = table
+        var reports: [Bool] = []
+        table.onFocusChange = { reports.append($0) }
+        // 测试里的窗口不会成为 key window（像弹出了对话框）：列表是第一响应者也不算有焦点
+        #expect(window.makeFirstResponder(table))
+        NotificationCenter.default.post(name: NSWindow.didResignKeyNotification, object: window)
+        NotificationCenter.default.post(name: NSWindow.didBecomeKeyNotification, object: window)
+        #expect(!reports.isEmpty)
+        #expect(!reports.contains(true))
+    }
+
     @Test("按住 ⌫、↩ 不放时只算一次（列表有限频，连着移走好几篇用户看不出来）")
     func heldKeysDoNotRepeat() throws {
         let table = NoteTableView()
