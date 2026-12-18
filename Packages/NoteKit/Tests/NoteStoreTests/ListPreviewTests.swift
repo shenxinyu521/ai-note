@@ -158,8 +158,12 @@ struct ListPreviewTests {
     /// 1 万篇笔记：一页列表卡片 < 100 毫秒，一次算完全部篇数 < 50 毫秒。数据在测试里生成，存在磁盘上的笔记库里；
     /// 先当成 v1 的旧库写进去，再打开升级，顺便量回填要多久。
     ///
-    /// 判法和 C-12 的万篇搜索测试一样：先预热一轮不计，之后每种查询取中位数和要求比；连预热在内任何一次都要 < 500 毫秒。
-    /// 只看最慢的一次会被机器偶尔的卡顿误判：CI 机器比本机慢一倍多，单次尖峰能到中位数的好几倍。
+    /// 不拿最慢的一次来判（同 C-23 的万篇搜索测试）：CI 的托管机器偶尔整机卡一下，单次会突然慢好几倍，
+    /// 2026-12-17 第一次推送时篇数 10 次的 P50 44 ms、最慢 50.2 ms 就挂过。现在这样判，列表一页和篇数各自：
+    /// - 先预热一遍，不计入下面两条；
+    /// - 列表一页：7 种查询轮流跑 5 轮，每种 5 次的中位数 < 100 ms，35 次合起来的 P95 < 100 ms；
+    ///   篇数：计时 40 次，中位数和 P95 都 < 50 ms。真的变慢了每次都慢，中位数就超；机器偶尔卡一下只影响一两次；
+    /// - 连预热在内，任何一次都不超过要求的 5 倍（一页 500 ms，篇数 250 ms）：挡住只偶尔出现、但慢得多的退化。
     @Test func tenThousandNotes() async throws {
         try await withDirectory { directory in
             let fixture = TenThousandNotes()
@@ -182,25 +186,33 @@ struct ListPreviewTests {
                 ("废纸篓", NoteQuery(scope: .trash), 0),
                 ("按标题", NoteQuery(sort: .titleAscending), 0),
             ]
-            var pageTimes: [String: [Duration]] = [:]
-            var slowest: Duration = .zero
-            for round in 0..<6 {
-                for (name, query, offset) in pageQueries {
-                    var count = 0
-                    let elapsed = try await clock.measure {
-                        count = try await repo.listItems(in: query, offset: offset, limit: 50).count
-                    }
-                    #expect(count > 0, "\(name) 应有结果")
-                    slowest = max(slowest, elapsed)
-                    if round > 0 { pageTimes[name, default: []].append(elapsed) }
+            let measurePage = { (index: Int) async throws -> Duration in
+                let (name, query, offset) = pageQueries[index]
+                var count = 0
+                let elapsed = try await clock.measure {
+                    count = try await repo.listItems(in: query, offset: offset, limit: 50).count
+                }
+                #expect(count > 0, "\(name) 应有结果")
+                return elapsed
+            }
+            var pageWarmUp: [Duration] = []
+            for index in pageQueries.indices {
+                pageWarmUp.append(try await measurePage(index))
+            }
+            // pageSamples[i]：第 i 种查询每一轮的耗时
+            let rounds = 5
+            var pageSamples = Array(repeating: [Duration](), count: pageQueries.count)
+            for _ in 0..<rounds {
+                for index in pageQueries.indices {
+                    pageSamples[index].append(try await measurePage(index))
                 }
             }
-            var countTimes: [Duration] = []
+
             var counts = NoteCounts()
-            for round in 0..<11 {
-                let elapsed = try await clock.measure { counts = try await repo.noteCounts() }
-                slowest = max(slowest, elapsed)
-                if round > 0 { countTimes.append(elapsed) }
+            let countWarmUp = try await clock.measure { counts = try await repo.noteCounts() }
+            var countSamples: [Duration] = []
+            for _ in 0..<40 {
+                countSamples.append(try await clock.measure { counts = try await repo.noteCounts() })
             }
             var fullList: [NoteListItem] = []
             let fullTime = try await clock.measure { fullList = try await repo.listItems(in: NoteQuery()) }
@@ -217,23 +229,43 @@ struct ListPreviewTests {
                     !$0.preview.summary.isEmpty || $0.note.isLocked
                 })
 
-            let pageMedians = pageTimes.mapValues { $0.sorted()[$0.count / 2] }
-            let slowestPage = try #require(pageMedians.max { $0.value < $1.value })
-            let allPages = pageTimes.values.flatMap(\.self).sorted()
-            let sortedCounts = countTimes.sorted()
-            let countMedian = sortedCounts[sortedCounts.count / 2]
+            let pageMedians = pageSamples.map { $0.sorted()[$0.count / 2] }
+            let pageSlowest = pageSamples.map { $0.max() ?? .zero }
+            let pageMeasured = pageSamples.flatMap(\.self).sorted()
+            let pageP95 = pageMeasured[pageMeasured.count * 95 / 100]
+            let countMeasured = countSamples.sorted()
+            let countMedian = countMeasured[countMeasured.count / 2]
+            let countP95 = countMeasured[countMeasured.count * 95 / 100]
+            /// 最大的那个值和对应的查询
+            func worst(_ values: [Duration]) -> String {
+                let index = values.indices.max { values[$0] < values[$1] } ?? 0
+                return "\(values[index].msText)（\(pageQueries[index].0)）"
+            }
             print(
                 """
-                [C-22] 1 万篇：回填 \(backfill)；一页 50 篇 \(allPages.count) 次 P50 \(allPages[allPages.count / 2])，\
-                最慢 \(allPages.last ?? .zero)，中位数最慢的查询 \(slowestPage.key) \(slowestPage.value)；\
-                篇数 \(sortedCounts.count) 次 P50 \(countMedian)，最慢 \(sortedCounts.last ?? .zero)；\
-                不分页全部 \(fullList.count) 篇 \(fullTime)（对照：notes(in:) \(notesTime)）
+                [C-22] 1 万篇：回填 \(backfill.msText)；\
+                一页 50 篇：预热最慢 \(worst(pageWarmUp))，计时 \(pageMeasured.count) 次 P50 \(pageMeasured[pageMeasured.count / 2].msText)，\
+                P95 \(pageP95.msText)，最慢 \(worst(pageSlowest))，每种 \(rounds) 次的中位数最慢 \(worst(pageMedians))；\
+                篇数：预热 \(countWarmUp.msText)，计时 \(countMeasured.count) 次 P50 \(countMedian.msText)，\
+                P95 \(countP95.msText)，最慢 \((countMeasured.last ?? .zero).msText)；\
+                不分页全部 \(fullList.count) 篇 \(fullTime.msText)（对照：notes(in:) \(notesTime.msText)）
                 """)
-            for (name, median) in pageMedians {
-                #expect(median < .milliseconds(100), "一页列表卡片（\(name)）的中位数：\(median)")
+
+            for (index, (name, _, _)) in pageQueries.enumerated() {
+                #expect(
+                    pageMedians[index] < .milliseconds(100),
+                    "一页列表卡片（\(name)）\(rounds) 次的中位数 \(pageMedians[index].msText)，每次：\(pageSamples[index].map(\.msText))"
+                )
+                #expect(
+                    max(pageWarmUp[index], pageSlowest[index]) < .milliseconds(500),
+                    "一页列表卡片（\(name)）预热 \(pageWarmUp[index].msText)，计时的 \(rounds) 次最慢 \(pageSlowest[index].msText)")
             }
-            #expect(countMedian < .milliseconds(50), "全部篇数的中位数：\(countMedian)")
-            #expect(slowest < .milliseconds(500), "连预热在内最慢的一次：\(slowest)")
+            #expect(pageP95 < .milliseconds(100), "一页列表卡片 \(pageMeasured.count) 次的 P95：\(pageP95.msText)")
+            #expect(countMedian < .milliseconds(50), "全部篇数 \(countMeasured.count) 次的中位数：\(countMedian.msText)")
+            #expect(countP95 < .milliseconds(50), "全部篇数 \(countMeasured.count) 次的 P95：\(countP95.msText)")
+            #expect(
+                max(countWarmUp, countMeasured.last ?? .zero) < .milliseconds(250),
+                "全部篇数预热 \(countWarmUp.msText)，计时的最慢 \((countMeasured.last ?? .zero).msText)")
         }
     }
 }
@@ -320,5 +352,14 @@ private struct TenThousandNotes {
                 }
             }
         }
+    }
+}
+
+extension Duration {
+    /// 毫秒，保留一位小数，例如 "12.3 ms"
+    fileprivate var msText: String {
+        let (seconds, attoseconds) = components
+        let milliseconds = Double(seconds) * 1_000 + Double(attoseconds) / 1e15
+        return String(format: "%.1f ms", milliseconds)
     }
 }
