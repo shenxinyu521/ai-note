@@ -123,8 +123,7 @@ extension GRDBNoteRepository {
     /// - 全部、置顶、废纸篓：扫一遍 notes。
     /// - 笔记本：每个未删除的笔记本连同它未删除的子孙（同 `.notebook(_, includeDescendants: true)`），
     ///   把各笔记本直接装着的篇数加起来。UNION 去重，父链成环也会停。
-    /// - 标签：先把用到的标签拆出各级（“a/b/c” → “a”“a/b”“a/b/c”），再按每一级数不重复的笔记。
-    ///   标签都是 `Tag.normalize` 过的，没有空的层级。
+    /// - 标签：见 `tagCounts`。
     private static func noteCounts(_ db: Database) throws -> NoteCounts {
         var counts = NoteCounts()
         let totals = try Row.fetchOne(
@@ -164,29 +163,58 @@ extension GRDBNoteRepository {
             counts.notebooks[id] = total
         }
 
-        // levels 先按所有用到的标签拆（只在废纸篓里用到的标签也拆，后面联查不到未删除的笔记，自然没有结果），
-        // 这样只扫一遍 note_tags 联查 notes。
-        let tagRows = try Row.fetchCursor(
+        counts.tags = try tagCounts(db)
+        return counts
+    }
+
+    /// 标签的篇数，含子标签，一篇笔记只算一次。标签都是 `Tag.normalize` 过的，没有空的层级。
+    ///
+    /// 先数每个标签直接贴着几篇未删除的笔记，再加到它的各级父标签上（“a/b/c” 加到 “a”“a/b”“a/b/c”）。
+    /// 父标签下面只有一个用到的标签时，这样加出来就是准的；下面有两个以上时，一篇笔记可能被加了好几次，
+    /// 这些父标签再单独去重数一遍。逐级都去重要把每个标签按层级展开好几遍，1 万篇时慢一倍多。
+    private static func tagCounts(_ db: Database) throws -> [String: Int] {
+        var counts: [String: Int] = [:]
+        var tagsUnder: [String: Int] = [:]
+        let direct = try Row.fetchCursor(
             db,
             sql: """
-                WITH RECURSIVE levels(tag, prefix, rest) AS (
-                    SELECT tag, '', tag FROM (SELECT DISTINCT tag FROM note_tags)
-                    UNION ALL
-                    SELECT tag,
-                        prefix || iif(prefix = '', '', '/')
-                            || iif(instr(rest, '/') > 0, substr(rest, 1, instr(rest, '/') - 1), rest),
-                        iif(instr(rest, '/') > 0, substr(rest, instr(rest, '/') + 1), '')
-                    FROM levels WHERE rest != ''
-                )
-                SELECT l.prefix AS tag, count(DISTINCT t.noteID) AS total
-                FROM levels l JOIN note_tags t ON t.tag = l.tag JOIN notes n ON n.id = t.noteID
-                WHERE n.deletedAt IS NULL AND l.prefix != ''
-                GROUP BY l.prefix
+                SELECT tag, count(*) AS total FROM note_tags
+                WHERE noteID NOT IN (SELECT id FROM notes WHERE deletedAt IS NOT NULL)
+                GROUP BY tag
                 """)
-        while let row = try tagRows.next() {
+        while let row = try direct.next() {
             let tag: String = row["tag"]
             let total: Int = row["total"]
-            counts.tags[tag] = total
+            var prefix = ""
+            for part in tag.split(separator: "/") {
+                prefix = prefix.isEmpty ? String(part) : prefix + "/" + part
+                counts[prefix, default: 0] += total
+                tagsUnder[prefix, default: 0] += 1
+            }
+        }
+
+        let parents = tagsUnder.filter { $0.value > 1 }.map(\.key)
+        // 在二进制排序中，父标签本身和所有以「父标签/」开头的子标签都在 [父标签, 父标签0) 内；
+        // 这个范围里还有“父标签-x”这类不相干的标签，用第二个条件排除。分批查，免得参数超过 SQLite 的上限。
+        for start in stride(from: 0, to: parents.count, by: 500) {
+            let batch = Array(parents[start..<min(start + 500, parents.count)])
+            let values = Array(repeating: "(?)", count: batch.count).joined(separator: ", ")
+            let deduplicated = try Row.fetchCursor(
+                db,
+                sql: """
+                    WITH parents(prefix) AS (VALUES \(values))
+                    SELECT p.prefix AS tag, count(DISTINCT t.noteID) AS total
+                    FROM parents p JOIN note_tags t ON t.tag >= p.prefix AND t.tag < p.prefix || '0'
+                    WHERE (t.tag = p.prefix OR substr(t.tag, length(p.prefix) + 1, 1) = '/')
+                        AND t.noteID NOT IN (SELECT id FROM notes WHERE deletedAt IS NOT NULL)
+                    GROUP BY p.prefix
+                    """,
+                arguments: StatementArguments(batch))
+            while let row = try deduplicated.next() {
+                let tag: String = row["tag"]
+                let total: Int = row["total"]
+                counts[tag] = total
+            }
         }
         return counts
     }

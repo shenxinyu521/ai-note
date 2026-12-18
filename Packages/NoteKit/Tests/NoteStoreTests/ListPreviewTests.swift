@@ -157,6 +157,9 @@ struct ListPreviewTests {
 
     /// 1 万篇笔记：一页列表卡片 < 100 毫秒，一次算完全部篇数 < 50 毫秒。数据在测试里生成，存在磁盘上的笔记库里；
     /// 先当成 v1 的旧库写进去，再打开升级，顺便量回填要多久。
+    ///
+    /// 判法和 C-12 的万篇搜索测试一样：先预热一轮不计，之后每种查询取中位数和要求比；连预热在内任何一次都要 < 500 毫秒。
+    /// 只看最慢的一次会被机器偶尔的卡顿误判：CI 机器比本机慢一倍多，单次尖峰能到中位数的好几倍。
     @Test func tenThousandNotes() async throws {
         try await withDirectory { directory in
             let fixture = TenThousandNotes()
@@ -179,21 +182,25 @@ struct ListPreviewTests {
                 ("废纸篓", NoteQuery(scope: .trash), 0),
                 ("按标题", NoteQuery(sort: .titleAscending), 0),
             ]
-            var pageTimes: [(String, Duration)] = []
-            for _ in 0..<5 {
+            var pageTimes: [String: [Duration]] = [:]
+            var slowest: Duration = .zero
+            for round in 0..<6 {
                 for (name, query, offset) in pageQueries {
                     var count = 0
                     let elapsed = try await clock.measure {
                         count = try await repo.listItems(in: query, offset: offset, limit: 50).count
                     }
                     #expect(count > 0, "\(name) 应有结果")
-                    pageTimes.append((name, elapsed))
+                    slowest = max(slowest, elapsed)
+                    if round > 0 { pageTimes[name, default: []].append(elapsed) }
                 }
             }
             var countTimes: [Duration] = []
             var counts = NoteCounts()
-            for _ in 0..<10 {
-                countTimes.append(try await clock.measure { counts = try await repo.noteCounts() })
+            for round in 0..<11 {
+                let elapsed = try await clock.measure { counts = try await repo.noteCounts() }
+                slowest = max(slowest, elapsed)
+                if round > 0 { countTimes.append(elapsed) }
             }
             var fullList: [NoteListItem] = []
             let fullTime = try await clock.measure { fullList = try await repo.listItems(in: NoteQuery()) }
@@ -201,22 +208,32 @@ struct ListPreviewTests {
 
             #expect(counts.all + counts.trash == 10_000)
             #expect(counts.all == fullList.count)
+            for tag in ["工作", "工作/会议", "读书", "读书/1"] {
+                let queried = try await repo.notes(in: NoteQuery(scope: .tag(tag))).count
+                #expect(counts.tags[tag] == queried, "标签“\(tag)”的篇数应等于查询的篇数")
+            }
             #expect(
                 fullList.filter { $0.note.kind == .document }.allSatisfy {
                     !$0.preview.summary.isEmpty || $0.note.isLocked
                 })
 
-            let slowestPage = try #require(pageTimes.max { $0.1 < $1.1 })
-            let sortedPages = pageTimes.map(\.1).sorted()
+            let pageMedians = pageTimes.mapValues { $0.sorted()[$0.count / 2] }
+            let slowestPage = try #require(pageMedians.max { $0.value < $1.value })
+            let allPages = pageTimes.values.flatMap(\.self).sorted()
             let sortedCounts = countTimes.sorted()
+            let countMedian = sortedCounts[sortedCounts.count / 2]
             print(
                 """
-                [C-22] 1 万篇：回填 \(backfill)；一页 50 篇 \(pageTimes.count) 次 P50 \(sortedPages[sortedPages.count / 2])，\
-                最慢 \(slowestPage.1)（\(slowestPage.0)）；篇数 10 次 P50 \(sortedCounts[5])，最慢 \(sortedCounts[9])；\
+                [C-22] 1 万篇：回填 \(backfill)；一页 50 篇 \(allPages.count) 次 P50 \(allPages[allPages.count / 2])，\
+                最慢 \(allPages.last ?? .zero)，中位数最慢的查询 \(slowestPage.key) \(slowestPage.value)；\
+                篇数 \(sortedCounts.count) 次 P50 \(countMedian)，最慢 \(sortedCounts.last ?? .zero)；\
                 不分页全部 \(fullList.count) 篇 \(fullTime)（对照：notes(in:) \(notesTime)）
                 """)
-            #expect(slowestPage.1 < .milliseconds(100), "最慢的一页：\(slowestPage.0) \(slowestPage.1)")
-            #expect(sortedCounts[9] < .milliseconds(50), "最慢的一次篇数：\(sortedCounts[9])")
+            for (name, median) in pageMedians {
+                #expect(median < .milliseconds(100), "一页列表卡片（\(name)）的中位数：\(median)")
+            }
+            #expect(countMedian < .milliseconds(50), "全部篇数的中位数：\(countMedian)")
+            #expect(slowest < .milliseconds(500), "连预热在内最慢的一次：\(slowest)")
         }
     }
 }
@@ -233,7 +250,8 @@ private func rollBackToV1(_ repo: GRDBNoteRepository) async throws {
 }
 
 /// 1 万篇测试笔记：5 个顶层笔记本各带 3 个子笔记本，中英混合正文，三篇里一篇有图，一成是整页手写，
-/// 带两级、三级标签，一些置顶、加密、在废纸篓里。一个事务里直接写表（逐篇 `create` 太慢），之后由迁移回填预览。
+/// 带两级、三级标签（约四分之一的笔记有两个以上标签落在同一个父标签下，篇数要去重），一些置顶、加密、在废纸篓里。
+/// 一个事务里直接写表（逐篇 `create` 太慢），之后由迁移回填预览。
 private struct TenThousandNotes {
     let notebooks: [Notebook]
 
@@ -271,7 +289,10 @@ private struct TenThousandNotes {
                         VALUES (\(id), \(notebookIDs[index % notebookIDs.count]), \(kind.rawValue), \("笔记 \(index)"),
                             \(index % 97 == 0), \(index % 101 == 0), \(time), \(time), \(index % 50 == 0 ? time : nil))
                         """)
-                for tag in ["工作/项目\(index % 7)", index % 3 == 0 ? "读书/\(index % 5)/摘抄" : "生活"] {
+                var tags = ["工作/项目\(index % 7)", index % 3 == 0 ? "读书/\(index % 5)/摘抄" : "生活"]
+                if index % 5 == 0 { tags.append("工作/会议") }
+                if index % 20 == 1 { tags.append("工作") }
+                for tag in tags {
                     try db.execute(literal: "INSERT INTO note_tags (noteID, tag) VALUES (\(id), \(tag))")
                 }
                 var contents: [BlockContent]

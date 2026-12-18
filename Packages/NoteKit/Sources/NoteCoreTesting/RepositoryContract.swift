@@ -551,15 +551,19 @@ public enum RepositoryContract {
             Note(notebookID: gone.id, title: "在已删笔记本里"),
             Note(notebookID: UUID(), kind: .whiteboard, title: "笔记本不存在", tags: ["生活"]),
             Note(notebookID: a.id, title: "废纸篓", tags: ["旧", "工作"], isPinned: true),
+            // “工作-旧”不在“工作”下面；“工作/项目b”自己和它的子标签贴在不同的笔记上
+            Note(notebookID: b.id, title: "相近的标签", tags: ["工作-旧", "工作/项目b"]),
         ]
         for note in notes { try await repo.create(note, blocks: []) }
         try await repo.moveToTrash(notes[5].id)
 
         let counts = try await repo.noteCounts()
-        try expect(counts.all == 5 && counts.pinned == 1 && counts.trash == 1, "全部、置顶、废纸篓的篇数不对：\(counts)")
-        try expect(counts.notebooks == [a.id: 3, b.id: 2, c.id: 1], "笔记本篇数应含子笔记本，不含已删除的笔记本：\(counts.notebooks)")
+        try expect(counts.all == 6 && counts.pinned == 1 && counts.trash == 1, "全部、置顶、废纸篓的篇数不对：\(counts)")
+        try expect(counts.notebooks == [a.id: 4, b.id: 3, c.id: 1], "笔记本篇数应含子笔记本，不含已删除的笔记本：\(counts.notebooks)")
         try expect(
-            counts.tags == ["工作": 2, "工作/项目a": 1, "工作/项目b": 1, "工作/项目b/细节": 1, "生活": 1],
+            counts.tags == [
+                "工作": 3, "工作/项目a": 1, "工作/项目b": 2, "工作/项目b/细节": 1, "工作-旧": 1, "生活": 1,
+            ],
             "标签篇数应含子标签、按笔记去重，不含只在废纸篓里的标签：\(counts.tags)")
 
         // 和查询的篇数逐项对照
