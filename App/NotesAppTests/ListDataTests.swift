@@ -162,6 +162,42 @@ struct ListDataTests {
         await waitUntil("等完拿到最新的", timeout: .seconds(6)) { model.notes.count == 4 }
     }
 
+    @Test("等的时候选中了列表里还没有的笔记：下一次刷新不把选中挪走（那次的结果可能比选中旧）")
+    func selectionMadeWhileWaitingSurvivesStaleRefresh() async throws {
+        let work = Notebook(name: "工作", sortKey: "M")
+        let other = Notebook(name: "个人", sortKey: "N")
+        try await repository.save(work)
+        try await repository.save(other)
+        let first = Note(notebookID: work.id, title: "甲")
+        try await repository.create(first, blocks: [])
+        try await repository.create(Note(notebookID: work.id, title: "乙"), blocks: [])
+        let elsewhere = Note(notebookID: other.id, title: "别处")
+        try await repository.create(elsewhere, blocks: [])
+
+        let model = makeModel()
+        model.listRefreshThrottleCount = 2
+        model.listRefreshInterval = .milliseconds(500)
+        model.selection = .notebook(work.id)
+        let list = Task { await model.observeCurrentList() }
+        defer { list.cancel() }
+        await waitUntil("第一次刷新") { model.notes.count == 2 }
+
+        // 等的时候：列表里又变了一次（留在 AsyncStream 里），同时选中换成了列表里没有的笔记
+        var renamed = first
+        renamed.title = "甲改"
+        try await repository.update(renamed)
+        model.selectedNoteID = elsewhere.id
+        await waitUntil("等完刷新") { model.notes.contains { $0.title == "甲改" } }
+        #expect(model.selectedNoteID == elsewhere.id, "这次刷新不挪走选中")
+
+        // 再刷新一次（这次的结果比选中新）：找不到就照常挪到第一篇
+        var renamedAgain = renamed
+        renamedAgain.title = "甲又改"
+        try await repository.update(renamedAgain)
+        await waitUntil("再刷新一次", timeout: .seconds(3)) { model.notes.contains { $0.title == "甲又改" } }
+        #expect(model.selectedNoteID == model.notes.first?.id)
+    }
+
     @Test("笔记少的时候不限制，改了马上刷新")
     func smallListsRefreshImmediately() async throws {
         let notebook = Notebook(name: "工作", sortKey: "M")

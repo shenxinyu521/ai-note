@@ -357,10 +357,13 @@ final class AppShellModel {
         }
         lastQueriedSearchText = trimmed
 
+        var selectionChangedWhileWaiting = false
         for await latest in dependencies.repository.observeListItems(query) {
             guard isCurrent() else { return }
+            let keepsSelection = selectionChangedWhileWaiting
+            selectionChangedWhileWaiting = false
             if trimmed.isEmpty {
-                applyListResult(items: latest, snippets: [:], error: nil)
+                applyListResult(items: latest, snippets: [:], error: nil, keepsSelection: keepsSelection)
             } else {
                 do {
                     let searchQuery = SearchQuery(trimmed, scope: query.scope, kinds: query.kinds)
@@ -375,17 +378,26 @@ final class AppShellModel {
                         if hit.source != .title, snippets[hit.noteID] == nil { snippets[hit.noteID] = hit.snippet }
                     }
                     let byID = Dictionary(uniqueKeysWithValues: latest.map { ($0.id, $0) })
-                    applyListResult(items: orderedIDs.compactMap { byID[$0] }, snippets: snippets, error: nil)
+                    applyListResult(
+                        items: orderedIDs.compactMap { byID[$0] }, snippets: snippets, error: nil,
+                        keepsSelection: keepsSelection)
                 } catch {
                     guard isCurrent() else { return }
-                    applyListResult(items: [], snippets: [:], error: "搜索失败：\(error.localizedDescription)")
+                    applyListResult(
+                        items: [], snippets: [:], error: "搜索失败：\(error.localizedDescription)",
+                        keepsSelection: keepsSelection)
                 }
             }
             // 笔记多的时候限制刷新频率。存储层每次保存都重查全部卡片，编辑器自动保存会一直触发；
             // 主线程每次要重算全部卡片、和表格里的逐行比对（1 万篇 Debug 约 40 ms）。刷完等一会儿再取下一个，
             // 这期间的变化 AsyncStream 只留最新的一次，所以不会漏，最多晚 `listRefreshInterval` 显示
             if latest.count >= listRefreshThrottleCount {
+                let selectedBefore = selectedNoteID
                 try? await Task.sleep(for: listRefreshInterval)
+                // 等的时候选中变了（比如新建了一篇）：AsyncStream 里留着的可能是那之前的结果，还没有这篇
+                // （存储层的推送是异步的，写完返回时新结果不一定已经到了）。下一次刷新不要因为列表里找不到它
+                // 就把选中挪走，再下一次就是新结果了
+                selectionChangedWhileWaiting = selectedNoteID != selectedBefore
             }
         }
     }
@@ -411,7 +423,10 @@ final class AppShellModel {
         backlinksState = NoteBacklinksState(noteID: targetID, backlinks: hits)
     }
 
-    private func applyListResult(items: [NoteListItem], snippets: [NoteID: String], error: String?) {
+    /// - Parameter keepsSelection: 列表里找不到选中的笔记时也不挪走选中（这次的结果可能比选中旧）
+    private func applyListResult(
+        items: [NoteListItem], snippets: [NoteID: String], error: String?, keepsSelection: Bool = false
+    ) {
         let newNotes = items.map(\.note)
         searchSnippets = snippets
         previews = Dictionary(items.map { ($0.id, $0.preview) }, uniquingKeysWith: { first, _ in first })
@@ -423,6 +438,7 @@ final class AppShellModel {
             selectedNoteIDs.insert(current)
             return
         }
+        if keepsSelection, selectedNoteID != nil { return }
         selectedNoteID = newNotes.first?.id
     }
 
