@@ -98,8 +98,8 @@ public final class FTSSearchService: SearchService, Sendable {
                 SELECT d.docID, d.noteID, d.blockIDs, -bm25(search_fts, 5.0, 1.0) AS score,
                     notes.updatedAt AS updatedAt
                 FROM search_fts
-                CROSS JOIN search_docs d ON d.docID = search_fts.rowid
-                CROSS JOIN notes ON notes.id = +d.noteID
+                JOIN search_docs d ON d.docID = search_fts.rowid
+                JOIN notes ON notes.id = d.noteID
                 WHERE search_fts MATCH \(match) AND NOT notes.isLocked AND \(condition)
             )
             SELECT docID, noteID, blockIDs, score, count(*) OVER () AS total FROM matched
