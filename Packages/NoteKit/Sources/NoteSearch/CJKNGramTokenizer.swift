@@ -15,13 +15,7 @@ import SQLite3
 public final class CJKNGramTokenizer: FTS5CustomTokenizer {
     public static let name = "note_cjk_ngram"
 
-    /// 供测试和对比实验使用的词元位置顺序：默认双字为主词元、单字同位；
-    /// 传入参数 `"unigram_primary"` 可切换为单字为主词元、双字同位，用于验证 `snippet()` 行为差异。
-    private let unigramPrimary: Bool
-
-    public required init(db: Database, arguments: [String]) throws {
-        self.unigramPrimary = arguments.contains("unigram_primary")
-    }
+    public required init(db: Database, arguments: [String]) throws {}
 
     public func tokenize(
         context: UnsafeMutableRawPointer?,
@@ -94,49 +88,26 @@ public final class CJKNGramTokenizer: FTS5CustomTokenizer {
                     bigram.unicodeScalars.append(current.scalar)
                     bigram.unicodeScalars.append(next.scalar)
 
-                    if unigramPrimary {
-                        let c1 = TextNormalizer.emit(
-                            token: unigram,
-                            flags: 0,
-                            byteStart: current.start,
-                            byteEnd: current.end,
-                            maxBytes: maxBytes,
-                            context: context,
-                            callback: tokenCallback
-                        )
-                        if c1 != SQLITE_OK { return c1 }
-                        let c2 = TextNormalizer.emit(
-                            token: bigram,
-                            flags: colocatedFlag,
-                            byteStart: current.start,
-                            byteEnd: next.end,
-                            maxBytes: maxBytes,
-                            context: context,
-                            callback: tokenCallback
-                        )
-                        if c2 != SQLITE_OK { return c2 }
-                    } else {
-                        let c1 = TextNormalizer.emit(
-                            token: bigram,
-                            flags: 0,
-                            byteStart: current.start,
-                            byteEnd: next.end,
-                            maxBytes: maxBytes,
-                            context: context,
-                            callback: tokenCallback
-                        )
-                        if c1 != SQLITE_OK { return c1 }
-                        let c2 = TextNormalizer.emit(
-                            token: unigram,
-                            flags: colocatedFlag,
-                            byteStart: current.start,
-                            byteEnd: current.end,
-                            maxBytes: maxBytes,
-                            context: context,
-                            callback: tokenCallback
-                        )
-                        if c2 != SQLITE_OK { return c2 }
-                    }
+                    let c1 = TextNormalizer.emit(
+                        token: bigram,
+                        flags: 0,
+                        byteStart: current.start,
+                        byteEnd: next.end,
+                        maxBytes: maxBytes,
+                        context: context,
+                        callback: tokenCallback
+                    )
+                    if c1 != SQLITE_OK { return c1 }
+                    let c2 = TextNormalizer.emit(
+                        token: unigram,
+                        flags: colocatedFlag,
+                        byteStart: current.start,
+                        byteEnd: current.end,
+                        maxBytes: maxBytes,
+                        context: context,
+                        callback: tokenCallback
+                    )
+                    if c2 != SQLITE_OK { return c2 }
                 } else {
                     let code = TextNormalizer.emit(
                         token: unigram,

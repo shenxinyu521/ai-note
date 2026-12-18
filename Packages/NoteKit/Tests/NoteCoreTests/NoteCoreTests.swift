@@ -157,3 +157,81 @@ struct InMemoryServiceTests {
         #expect(try Data(contentsOf: try await store.url(for: a)) == data)
     }
 }
+
+@Suite("列表卡片预览的规则")
+struct NoteListPreviewTests {
+    private let note = UUID()
+
+    private func block(_ key: String, _ text: String, parent: BlockID? = nil, id: BlockID = UUID()) -> Block {
+        Block(id: id, noteID: note, parentID: parent, sortKey: key, content: .paragraph(RichText(text)))
+    }
+
+    @Test func documentOrderIsPreorderOfTheBlockTree() {
+        let a = block("1", "a")
+        let a1 = block("5", "a1", parent: a.id)
+        let a2 = block("6", "a2", parent: a.id)
+        let a1x = block("0", "a1x", parent: a1.id)
+        let b = block("2", "b")
+        let orphan = block("3", "父块还没到", parent: UUID())
+        let ordered = NoteListPreview.documentOrder(
+            [a2, orphan, a1x, b, a, a1], id: \.id, parentID: \.parentID, sortKey: \.sortKey)
+        #expect(ordered.map(\.content.plainText) == ["a", "a1", "a1x", "a2", "b", "父块还没到"])
+    }
+
+    @Test func sameSortKeyIsOrderedByIDBytes() {
+        let ids = (0..<20).map { _ in UUID() }
+        let blocks = ids.map { block("V", $0.uuidString, id: $0) }
+        let ordered = NoteListPreview.documentOrder(
+            blocks.shuffled(), id: \.id, parentID: \.parentID, sortKey: \.sortKey)
+        #expect(ordered.map(\.id) == ids.sorted { $0.uuidString < $1.uuidString })
+    }
+
+    @Test func cyclesAreKeptAfterReachableBlocks() {
+        let x = UUID()
+        let y = UUID()
+        let cycleX = block("1", "环 x", parent: y, id: x)
+        let cycleY = block("2", "环 y", parent: x, id: y)
+        let selfParent = UUID()
+        let loop = block("0", "自己是自己的父块", parent: selfParent, id: selfParent)
+        let root = block("9", "顶层")
+        let ordered = NoteListPreview.documentOrder(
+            [cycleY, root, loop, cycleX], id: \.id, parentID: \.parentID, sortKey: \.sortKey)
+        #expect(ordered.map(\.content.plainText) == ["顶层", "自己是自己的父块", "环 x", "环 y"])
+    }
+
+    @Test func whitespaceCollapsesToSingleSpaces() {
+        let preview = NoteListPreview(blocks: [
+            block("1", "  开头\r\n第二行\u{00A0}\u{3000}全角空格\t\t制表符  "),
+            block("2", "\n\n"),
+            block("3", "下一块"),
+        ])
+        #expect(preview.summary == "开头 第二行 全角空格 制表符 下一块")
+    }
+
+    @Test func summaryStopsAtLengthWithoutTrailingSpace() {
+        let limit = NoteListPreview.summaryLength
+        let exact = NoteListPreview(blocks: [block("1", String(repeating: "x", count: limit))])
+        #expect(exact.summary.count == limit)
+        let exactThenMore = NoteListPreview(blocks: [
+            block("1", String(repeating: "x", count: limit - 2)), block("2", "yz"),
+        ])
+        #expect(exactThenMore.summary == String(repeating: "x", count: limit - 2) + " y", "空格也算一个字符")
+        let spaceAtEnd = NoteListPreview(blocks: [block("1", String(repeating: "x", count: limit - 1) + " y")])
+        #expect(spaceAtEnd.summary == String(repeating: "x", count: limit - 1))
+    }
+
+    @Test func builderReportsWhatItStillNeeds() {
+        var builder = NoteListPreview.Builder()
+        #expect(builder.needsText && builder.needsImage && builder.needsInk && !builder.isComplete)
+        builder.add(.paragraph(RichText(String(repeating: "字", count: NoteListPreview.summaryLength))))
+        #expect(!builder.needsText)
+        let image = AttachmentRef(
+            sha256: String(repeating: "f", count: 64), mimeType: "image/png", fileName: "a", byteCount: 1)
+        builder.add(.image(image, width: nil))
+        builder.add(.image(AttachmentRef(sha256: "", mimeType: "", fileName: "", byteCount: 0), width: nil))
+        #expect(!builder.needsImage && builder.preview.firstImage == image, "只认第一张图片")
+        let ink = InkRef(width: 1, height: 2)
+        builder.add(.ink(ink))
+        #expect(builder.isComplete && builder.preview.ink == ink)
+    }
+}

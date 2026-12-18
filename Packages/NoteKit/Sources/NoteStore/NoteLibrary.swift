@@ -46,7 +46,12 @@ public struct NoteLibrary: Sendable {
     ///
     /// 打开成功后清理 `attachments/.incoming/`、`ink/.incoming/` 里超过 `staleTemporaryFileAge` 的临时文件。
     /// 会读写磁盘、跑迁移，不要在主线程上调。
-    public static func open(at directory: URL, now: Date = .now) throws(NoteLibraryOpenError) -> NoteLibrary {
+    ///
+    /// - Parameter extensions: 其它后端模块（比如 NoteSearch 的全文索引）挂到库上的分词器和迁移，
+    ///   见 `NoteStoreExtension`。同一个库每次打开都要传同一组，少传了会当成更新版本的库（`newerVersion`）。
+    public static func open(
+        at directory: URL, now: Date = .now, extensions: [NoteStoreExtension] = []
+    ) throws(NoteLibraryOpenError) -> NoteLibrary {
         let database = databaseURL(in: directory)
         let wal = directory.appending(component: "library.sqlite-wal", directoryHint: .notDirectory)
 
@@ -56,7 +61,7 @@ public struct NoteLibrary: Sendable {
             // 第一次启动
             do {
                 try DurableFile.createDirectory(directory)
-                repository = try GRDBNoteRepository(databaseURL: database)
+                repository = try GRDBNoteRepository(databaseURL: database, extensions: extensions)
             } catch {
                 throw .cannotCreate(directory: directory, reason: describe(error))
             }
@@ -68,7 +73,7 @@ public struct NoteLibrary: Sendable {
             throw .cannotOpen(database: database, reason: describe(POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)))
         case (.present, _):
             do {
-                repository = try GRDBNoteRepository(databaseURL: database)
+                repository = try GRDBNoteRepository(databaseURL: database, extensions: extensions)
             } catch let error as UnknownMigrationsError {
                 throw .newerVersion(database: database, unknownMigrations: error.identifiers)
             } catch {

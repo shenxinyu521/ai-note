@@ -4,22 +4,37 @@ import NoteCore
 
 /// 使用文件库时请为每个笔记库复用一个实例，订阅和读写共享同一个连接池。
 public struct GRDBNoteRepository: NoteRepository {
-    let writer: any DatabaseWriter
+    /// 本包的其它后端模块（比如 NoteSearch）直接读写同一个库用；App 看不到，写操作只能走 Repository。
+    package let writer: any DatabaseWriter
 
-    public init(databaseURL: URL) throws {
-        let pool = try DatabasePool(path: databaseURL.path)
+    /// - Parameter extensions: 其它后端模块挂到这个库上的分词器和迁移，见 `NoteStoreExtension`。
+    public init(databaseURL: URL, extensions: [NoteStoreExtension] = []) throws {
+        let pool = try DatabasePool(path: databaseURL.path, configuration: Self.configuration(extensions))
         // DatabasePool 使用 WAL。每次提交都同步日志，包括尚未 checkpoint 的最近一次编辑。
         try pool.writeWithoutTransaction { try $0.execute(sql: "PRAGMA synchronous = FULL") }
-        try self.init(writer: pool)
+        try self.init(writer: pool, extensions: extensions)
     }
 
-    public static func inMemory() throws -> Self {
-        try Self(writer: DatabaseQueue())
+    public static func inMemory(extensions: [NoteStoreExtension] = []) throws -> Self {
+        try Self(writer: DatabaseQueue(configuration: configuration(extensions)), extensions: extensions)
     }
 
-    private init(writer: any DatabaseWriter) throws {
-        try StoreSchema.migrate(writer)
+    private init(writer: any DatabaseWriter, extensions: [NoteStoreExtension]) throws {
+        try StoreSchema.migrate(writer, extensions: extensions)
         self.writer = writer
+    }
+
+    private static func configuration(_ extensions: [NoteStoreExtension]) -> Configuration {
+        var configuration = Configuration()
+        // 库被别的连接短暂锁住时等一会儿，不立刻报错：比如退出后马上重开 App，上一个进程还在做最后一次检查点；
+        // 扩展在连接打开时就要读表结构（注册分词器），也会碰到这种锁。
+        configuration.busyMode = .timeout(5)
+        if !extensions.isEmpty {
+            configuration.prepareDatabase { db in
+                for item in extensions { try item.prepareDatabase(db) }
+            }
+        }
+        return configuration
     }
 
     public func save(_ notebook: Notebook) async throws {
@@ -51,11 +66,14 @@ public struct GRDBNoteRepository: NoteRepository {
             for block in blocks {
                 try Self.saveBlock(db, block, to: note.id, at: now, inserting: true)
             }
+            // 新建时块就是传进来的这些，不用再从库里读
+            try ListPreviewStore.save(db, note.isLocked ? .empty : NoteListPreview(blocks: blocks), for: note.id)
         }
     }
 
     public func update(_ note: Note) async throws {
         try await writer.write { db in
+            let wasLocked = try Bool.fetchOne(db, sql: "SELECT isLocked FROM notes WHERE id = ?", arguments: [note.id])
             try db.execute(
                 literal: """
                     UPDATE notes SET notebookID = \(note.notebookID), kind = \(note.kind.rawValue), title = \(note.title),
@@ -65,6 +83,8 @@ public struct GRDBNoteRepository: NoteRepository {
             guard db.changesCount == 1 else { throw NoteCoreError.notFound(note.id) }
             try db.execute(literal: "DELETE FROM note_tags WHERE noteID = \(note.id)")
             try Self.insertTags(db, note)
+            // 加密时清掉预览，解密时按现在的块重算
+            if wasLocked != note.isLocked { try ListPreviewStore.refresh(db, note.id) }
         }
     }
 
@@ -99,6 +119,7 @@ public struct GRDBNoteRepository: NoteRepository {
                         """)
             }
             try db.execute(literal: "UPDATE notes SET updatedAt = \(now) WHERE id = \(note)")
+            try ListPreviewStore.refresh(db, note)
         }
     }
 

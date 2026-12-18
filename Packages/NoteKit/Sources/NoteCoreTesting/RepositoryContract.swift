@@ -45,6 +45,15 @@ public enum RepositoryContract {
         Check(name: "observeNotes 先推送当前结果，变化后再推送", run: observeNotes),
         Check(name: "observeBlocks 跟随编辑，永久删除后推送空数组", run: observeBlocks),
         Check(name: "observeBlocks：永久删除没有块的笔记也会推送", run: observeBlocksOfEmptyNote),
+        Check(name: "列表卡片：和 notes(in:) 同样的笔记和顺序，能分页", run: listItemsMatchNotes),
+        Check(name: "列表卡片：摘要按块的顺序，去掉格式，空白变成一个空格", run: listSummaryRules),
+        Check(name: "列表卡片：摘要最多 summaryLength 个字符，不以空格结尾", run: listSummaryLength),
+        Check(name: "列表卡片：第一张图片和手写画布按块的顺序", run: listMedia),
+        Check(name: "列表卡片：编辑、删块后预览跟着变，废纸篓里也有预览", run: listPreviewFollowsEdits),
+        Check(name: "列表卡片：加密笔记没有预览，解密后恢复", run: listPreviewOfLockedNotes),
+        Check(name: "篇数：全部、置顶、废纸篓、笔记本和标签都和查询的篇数一致", run: noteCounts),
+        Check(name: "observeListItems 先推送当前结果，改正文后推送新摘要", run: observeListItems),
+        Check(name: "observeNoteCounts 先推送当前篇数，变化后推送新值", run: observeNoteCounts),
     ]
 
     // MARK: - 检查项
@@ -312,7 +321,302 @@ public enum RepositoryContract {
         try await firstValue(of: stream, "永久删除没有块的笔记后，也应再推送一次空数组") { $0.isEmpty }
     }
 
+    // MARK: - 列表卡片和篇数
+
+    static func listItemsMatchNotes(_ repo: any NoteRepository) async throws {
+        let parent = try await makeNotebook(repo, name: "父")
+        let child = try await makeNotebook(repo, name: "子", parent: parent.id)
+        let t0 = Date(timeIntervalSince1970: 1_000_000)
+        let notes = [
+            Note(notebookID: parent.id, title: "甲", tags: ["工作"], isPinned: true, createdAt: t0),
+            Note(notebookID: child.id, title: "乙", tags: ["工作/项目A"], createdAt: t0.addingTimeInterval(10)),
+            Note(notebookID: child.id, kind: .handwriting, title: "丙", createdAt: t0.addingTimeInterval(20)),
+            Note(notebookID: parent.id, title: "丁", tags: ["生活"], createdAt: t0.addingTimeInterval(30)),
+            Note(notebookID: parent.id, title: "戊", createdAt: t0.addingTimeInterval(40)),
+            Note(notebookID: parent.id, title: "已删", tags: ["工作"], createdAt: t0.addingTimeInterval(50)),
+        ]
+        for note in notes {
+            let block = Block(noteID: note.id, sortKey: "V", content: .paragraph(RichText("\(note.title)的正文")))
+            try await repo.create(note, blocks: [block])
+        }
+        try await repo.moveToTrash(notes[5].id)
+
+        let queries = [
+            NoteQuery(), NoteQuery(scope: .pinned), NoteQuery(scope: .trash),
+            NoteQuery(scope: .notebook(parent.id, includeDescendants: true)),
+            NoteQuery(scope: .notebook(parent.id, includeDescendants: false)), NoteQuery(scope: .tag("工作")),
+            NoteQuery(scope: .tag("#")), NoteQuery(kinds: [.handwriting]),
+            NoteQuery(sort: .createdDescending), NoteQuery(sort: .titleAscending, pinnedFirst: false),
+        ]
+        for query in queries {
+            let expected = try await repo.notes(in: query)
+            let items = try await repo.listItems(in: query, offset: 0, limit: nil)
+            try expect(items.map(\.note) == expected, "\(query) 的卡片应和 notes(in:) 一致")
+            for item in items {
+                let preview = NoteListPreview(blocks: try await repo.blocks(of: item.id))
+                try expect(item.preview == preview, "\(item.note.title) 的预览应按 NoteListPreview(blocks:) 的规则算")
+            }
+        }
+
+        let all = try await repo.notes(in: NoteQuery()).map(\.id)
+        try expect(all.count == 5, "应有 5 篇未删除的笔记")
+        var paged: [NoteID] = []
+        for offset in stride(from: 0, to: 6, by: 2) {
+            paged += try await repo.listItems(in: NoteQuery(), offset: offset, limit: 2).map(\.id)
+        }
+        try expect(paged == all, "每页 2 篇依次取完，应和不分页的结果一致")
+        try expect(
+            try await repo.listItems(in: NoteQuery(), offset: 3, limit: nil).map(\.id) == Array(all[3...]),
+            "limit 为 nil 时取到最后")
+        try expect(try await repo.listItems(in: NoteQuery(), offset: 5, limit: 2).isEmpty, "offset 超出范围应返回空数组")
+        try expect(try await repo.listItems(in: NoteQuery(), offset: 0, limit: 0).isEmpty, "limit 为 0 应返回空数组")
+        try expect(try await repo.listItems(in: NoteQuery()).map(\.id) == all, "不带分页参数时返回全部")
+        try await expectThrows("offset 是负数时应抛错") {
+            _ = try await repo.listItems(in: NoteQuery(), offset: -1, limit: nil)
+        }
+        try await expectThrows("limit 是负数时应抛错") {
+            _ = try await repo.listItems(in: NoteQuery(), offset: 0, limit: -1)
+        }
+    }
+
+    static func listSummaryRules(_ repo: any NoteRepository) async throws {
+        let nb = try await makeNotebook(repo)
+        let note = Note(notebookID: nb.id, title: "摘要")
+        let heading = RichText(runs: [TextRun("  项目 "), TextRun("计划", marks: [.bold, .italic])])
+        let parent = Block(noteID: note.id, sortKey: "3", content: .bulletItem("要点"))
+        // 子块的 sortKey 比前面的块都小：按 sortKey 平铺会排到最前，按块树它在父块后面
+        let blocks = [
+            Block(noteID: note.id, sortKey: "1", content: .heading(level: 1, text: heading)),
+            Block(noteID: note.id, sortKey: "2", content: .paragraph("第一行\n第二行\t\t末尾  ")),
+            parent,
+            Block(noteID: note.id, parentID: parent.id, sortKey: "0", content: .bulletItem("子项")),
+            Block(noteID: note.id, sortKey: "4", content: .divider),
+            Block(noteID: note.id, sortKey: "5", content: .todo(checked: true, text: "待办\r\n")),
+            Block(noteID: note.id, sortKey: "6", content: .code(language: "swift", text: "let x = 1")),
+            Block(noteID: note.id, sortKey: "7", content: .paragraph("")),
+            Block(noteID: note.id, sortKey: "8", content: .quote("结尾\u{3000}")),
+        ]
+        try await repo.create(note, blocks: blocks.reversed())
+        let item = try await listItem(repo, note.id)
+        try expect(
+            item.preview.summary == "项目 计划 第一行 第二行 末尾 要点 子项 待办 let x = 1 结尾",
+            "摘要不对：“\(item.preview.summary)”")
+        try expect(item.preview.firstImage == nil && item.preview.ink == nil, "没有图片和手写块时两个引用都是 nil")
+
+        let empty = Note(notebookID: nb.id, title: "空")
+        try await repo.create(empty, blocks: [Block(noteID: empty.id, sortKey: "V", content: .paragraph(" \n "))])
+        try expect(try await listItem(repo, empty.id).preview == .empty, "只有空白的笔记没有摘要")
+    }
+
+    static func listSummaryLength(_ repo: any NoteRepository) async throws {
+        let limit = NoteListPreview.summaryLength
+        let nb = try await makeNotebook(repo)
+        let long = Note(notebookID: nb.id, title: "长")
+        let text = String(repeating: "字", count: limit + 50)
+        try await repo.create(long, blocks: [Block(noteID: long.id, sortKey: "V", content: .paragraph(RichText(text)))])
+        try expect(
+            try await listItem(repo, long.id).preview.summary == String(repeating: "字", count: limit),
+            "超长的正文应截成 \(limit) 个字符")
+
+        // 第 limit 个字符正好是空格：不能以空格结尾
+        let spaced = Note(notebookID: nb.id, title: "空格")
+        let words = String(repeating: "a", count: limit - 1) + " bcd"
+        try await repo.create(
+            spaced, blocks: [Block(noteID: spaced.id, sortKey: "V", content: .paragraph(RichText(words)))])
+        try expect(
+            try await listItem(repo, spaced.id).preview.summary == String(repeating: "a", count: limit - 1),
+            "放不下“空格 + 下一个字”时应停在空格前")
+
+        // 一个字符由多个 Unicode 标量组成时按一个算
+        let emoji = Note(notebookID: nb.id, title: "表情")
+        try await repo.create(
+            emoji,
+            blocks: [
+                Block(
+                    noteID: emoji.id, sortKey: "V",
+                    content: .paragraph(RichText(String(repeating: "👨‍👩‍👧", count: limit + 1))))
+            ])
+        try expect(
+            try await listItem(repo, emoji.id).preview.summary.count == limit, "按 Character 计数，组合表情算一个字符")
+    }
+
+    static func listMedia(_ repo: any NoteRepository) async throws {
+        let nb = try await makeNotebook(repo)
+        let note = Note(notebookID: nb.id, title: "图文")
+        let early = AttachmentRef(
+            sha256: String(repeating: "a", count: 64), mimeType: "image/png", fileName: "早.png", byteCount: 1)
+        let late = AttachmentRef(
+            sha256: String(repeating: "b", count: 64), mimeType: "image/jpeg", fileName: "晚.jpg", byteCount: 2)
+        let file = AttachmentRef(
+            sha256: String(repeating: "c", count: 64), mimeType: "application/pdf", fileName: "报告.pdf", byteCount: 3)
+        let firstInk = InkRef(width: 300, height: 200, paper: .grid)
+        let toggle = Block(noteID: note.id, sortKey: "2", content: .toggle("折叠"))
+        let blocks = [
+            Block(noteID: note.id, sortKey: "1", content: .file(file)),
+            toggle,
+            // 子块排在后面的顶层块之前
+            Block(noteID: note.id, parentID: toggle.id, sortKey: "9", content: .image(early, width: 200)),
+            Block(noteID: note.id, parentID: toggle.id, sortKey: "A", content: .ink(firstInk)),
+            Block(noteID: note.id, sortKey: "3", content: .image(late, width: nil)),
+            Block(noteID: note.id, sortKey: "4", content: .ink(InkRef(width: 10, height: 10))),
+        ]
+        try await repo.create(note, blocks: blocks)
+        let preview = try await listItem(repo, note.id).preview
+        try expect(preview.firstImage == early, "第一张图片应按块树的先序取，不按 sortKey 平铺")
+        try expect(preview.ink == firstInk, "手写画布应取第一个手写块")
+        try expect(preview.summary == "报告.pdf 折叠", "文件块的文字是文件名：“\(preview.summary)”")
+
+        let canvas = InkRef(width: 800, height: 1100, paper: .lined)
+        let sketch = Note(notebookID: nb.id, kind: .handwriting, title: "手写")
+        try await repo.create(sketch, blocks: [Block(noteID: sketch.id, sortKey: "V", content: .ink(canvas))])
+        try expect(
+            try await listItem(repo, sketch.id).preview == NoteListPreview(ink: canvas),
+            "整页手写笔记：只有手写画布，没有摘要和图片")
+    }
+
+    static func listPreviewFollowsEdits(_ repo: any NoteRepository) async throws {
+        let nb = try await makeNotebook(repo)
+        let note = Note(notebookID: nb.id, title: "会变的")
+        let image = AttachmentRef(
+            sha256: String(repeating: "d", count: 64), mimeType: "image/png", fileName: "图.png", byteCount: 1)
+        var first = Block(noteID: note.id, sortKey: "1", content: .paragraph("旧的开头"))
+        let picture = Block(noteID: note.id, sortKey: "2", content: .image(image, width: nil))
+        let rest = Block(noteID: note.id, sortKey: "3", content: .paragraph("后文"))
+        try await repo.create(note, blocks: [first, picture, rest])
+        try expect(
+            try await listItem(repo, note.id).preview == NoteListPreview(summary: "旧的开头 后文", firstImage: image),
+            "新建后的预览不对")
+
+        first.content = .paragraph("新的开头")
+        let inserted = Block(noteID: note.id, sortKey: "0", content: .heading(level: 2, text: "插在最前"))
+        try await repo.apply(BlockChangeSet(upserts: [first, inserted]), to: note.id)
+        try expect(try await listItem(repo, note.id).preview.summary == "插在最前 新的开头 后文", "改块、插块后摘要应更新")
+
+        try await repo.apply(BlockChangeSet(deletions: [picture.id]), to: note.id)
+        try expect(try await listItem(repo, note.id).preview.firstImage == nil, "删掉图片块后不应再有图片")
+
+        try await repo.moveToTrash(note.id)
+        let trashed = try await repo.listItems(in: NoteQuery(scope: .trash), offset: 0, limit: nil)
+        try expect(trashed.first?.preview.summary == "插在最前 新的开头 后文", "废纸篓里的卡片也有摘要")
+        try await repo.restore(note.id)
+
+        try await repo.apply(BlockChangeSet(deletions: [first.id, inserted.id, rest.id]), to: note.id)
+        try expect(try await listItem(repo, note.id).preview == .empty, "块都删掉后预览为空")
+    }
+
+    static func listPreviewOfLockedNotes(_ repo: any NoteRepository) async throws {
+        let nb = try await makeNotebook(repo)
+        var note = Note(notebookID: nb.id, title: "秘密", isLocked: true)
+        let image = AttachmentRef(
+            sha256: String(repeating: "e", count: 64), mimeType: "image/png", fileName: "图.png", byteCount: 1)
+        let ink = InkRef(width: 100, height: 100)
+        var text = Block(noteID: note.id, sortKey: "1", content: .paragraph("不能露出来的字"))
+        try await repo.create(
+            note,
+            blocks: [
+                text, Block(noteID: note.id, sortKey: "2", content: .image(image, width: nil)),
+                Block(noteID: note.id, sortKey: "3", content: .ink(ink)),
+            ])
+        try expect(try await listItem(repo, note.id).preview == .empty, "加密笔记新建后没有预览")
+
+        text.content = .paragraph("加密时改的字")
+        try await repo.apply(BlockChangeSet(upserts: [text]), to: note.id)
+        try expect(try await listItem(repo, note.id).preview == .empty, "加密笔记改了正文也没有预览")
+
+        note.isLocked = false
+        try await repo.update(note)
+        try expect(
+            try await listItem(repo, note.id).preview
+                == NoteListPreview(summary: "加密时改的字", firstImage: image, ink: ink),
+            "解密后应按现在的正文恢复预览")
+
+        note.isLocked = true
+        try await repo.update(note)
+        try expect(try await listItem(repo, note.id).preview == .empty, "重新加密后预览应清空")
+    }
+
+    static func noteCounts(_ repo: any NoteRepository) async throws {
+        let keys = SortKey.sequence(count: 5)
+        let a = Notebook(name: "A", sortKey: keys[0])
+        let b = Notebook(parentID: a.id, name: "B", sortKey: keys[1])
+        let c = Notebook(parentID: b.id, name: "C", sortKey: keys[2])
+        let gone = Notebook(parentID: a.id, name: "已删", sortKey: keys[3], deletedAt: Date())
+        let empty = Notebook(name: "空", sortKey: keys[4])
+        for notebook in [a, b, c, gone, empty] { try await repo.save(notebook) }
+
+        let notes = [
+            Note(notebookID: a.id, title: "置顶", isPinned: true),
+            Note(notebookID: b.id, title: "两级标签", tags: ["工作", "工作/项目a"]),
+            Note(notebookID: c.id, kind: .handwriting, title: "手写", tags: ["工作/项目b/细节"]),
+            Note(notebookID: gone.id, title: "在已删笔记本里"),
+            Note(notebookID: UUID(), kind: .whiteboard, title: "笔记本不存在", tags: ["生活"]),
+            Note(notebookID: a.id, title: "废纸篓", tags: ["旧", "工作"], isPinned: true),
+            // “工作-旧”不在“工作”下面；“工作/项目b”自己和它的子标签贴在不同的笔记上
+            Note(notebookID: b.id, title: "相近的标签", tags: ["工作-旧", "工作/项目b"]),
+        ]
+        for note in notes { try await repo.create(note, blocks: []) }
+        try await repo.moveToTrash(notes[5].id)
+
+        let counts = try await repo.noteCounts()
+        try expect(counts.all == 6 && counts.pinned == 1 && counts.trash == 1, "全部、置顶、废纸篓的篇数不对：\(counts)")
+        try expect(counts.notebooks == [a.id: 4, b.id: 3, c.id: 1], "笔记本篇数应含子笔记本，不含已删除的笔记本：\(counts.notebooks)")
+        try expect(
+            counts.tags == [
+                "工作": 3, "工作/项目a": 1, "工作/项目b": 2, "工作/项目b/细节": 1, "工作-旧": 1, "生活": 1,
+            ],
+            "标签篇数应含子标签、按笔记去重，不含只在废纸篓里的标签：\(counts.tags)")
+
+        // 和查询的篇数逐项对照
+        try expect(counts.all == (try await repo.notes(in: NoteQuery())).count, "all 应等于 .all 的篇数")
+        try expect(
+            counts.pinned == (try await repo.notes(in: NoteQuery(scope: .pinned))).count, "pinned 应等于 .pinned 的篇数")
+        try expect(counts.trash == (try await repo.notes(in: NoteQuery(scope: .trash))).count, "trash 应等于 .trash 的篇数")
+        for notebook in try await repo.notebooks() {
+            let queried = try await repo.notes(in: NoteQuery(scope: .notebook(notebook.id, includeDescendants: true)))
+            try expect(counts.notebooks[notebook.id, default: 0] == queried.count, "笔记本“\(notebook.name)”的篇数应等于查询的篇数")
+        }
+        for (tag, count) in counts.tags {
+            try expect(count == (try await repo.notes(in: NoteQuery(scope: .tag(tag)))).count, "标签“\(tag)”的篇数应等于查询的篇数")
+        }
+    }
+
+    static func observeListItems(_ repo: any NoteRepository) async throws {
+        let (note, blocks) = try await makeNote(repo, blockTexts: ["原来的开头"])
+        let stream = repo.observeListItems(NoteQuery())
+        try await firstValue(of: stream, "初始推送应包含已有笔记和它的摘要") {
+            $0.map(\.id) == [note.id] && $0.first?.preview.summary == "原来的开头"
+        }
+        var edited = blocks[0]
+        edited.content = .paragraph("改过的开头")
+        try await repo.apply(BlockChangeSet(upserts: [edited]), to: note.id)
+        try await firstValue(of: stream, "改正文后应推送新摘要") { $0.first?.preview.summary == "改过的开头" }
+        let (added, _) = try await makeNote(repo, blockTexts: ["第二篇"])
+        try await firstValue(of: stream, "新建笔记后应推送") { Set($0.map(\.id)) == [note.id, added.id] }
+    }
+
+    static func observeNoteCounts(_ repo: any NoteRepository) async throws {
+        let (note, _) = try await makeNote(repo)
+        let stream = repo.observeNoteCounts()
+        try await firstValue(of: stream, "初始推送应是当前篇数") { $0.all == 1 && $0.trash == 0 }
+        var tagged = note
+        tagged.tags = ["新标签/子"]
+        try await repo.update(tagged)
+        try await firstValue(of: stream, "改标签后应推送") { $0.tags == ["新标签": 1, "新标签/子": 1] }
+        try await repo.moveToTrash(note.id)
+        try await firstValue(of: stream, "移入废纸篓后应推送") { $0.all == 0 && $0.trash == 1 && $0.tags.isEmpty }
+    }
+
     // MARK: - 工具
+
+    /// 一篇笔记的列表卡片（不管在不在废纸篓）
+    static func listItem(_ repo: any NoteRepository, _ id: NoteID) async throws -> NoteListItem {
+        guard let note = try await repo.note(id) else { throw Violation(description: "笔记 \(id) 不存在") }
+        let scope: NoteQuery.Scope = note.isTrashed ? .trash : .all
+        guard let item = try await repo.listItems(in: NoteQuery(scope: scope)).first(where: { $0.id == id }) else {
+            throw Violation(description: "列表里没有笔记“\(note.title)”")
+        }
+        return item
+    }
 
     static func makeNotebook(
         _ repo: any NoteRepository, name: String = "测试", parent: NotebookID? = nil

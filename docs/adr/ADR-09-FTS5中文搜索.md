@@ -34,8 +34,8 @@ G-02 在 1 万篇中英混合笔记上实测方案 A：
 
 ## 实现注意
 
-- 搜索索引表放进新的 `v2` 迁移，不改已有的 `v1`（ADR-03）。
-- 原型代码在 `Packages/NoteKit/Sources/NoteSearch/`，基准测试在 `Tests/NoteSearchTests/`。
+- 搜索索引表放进新的迁移 `fts-index`，不改已有的 `v1`（ADR-03）。NoteStore 不能 import NoteSearch，迁移和分词器通过 `NoteStoreExtension` 由 App 组装（C-12，`docs/02` 第 5、10 节）。
+- C-12 把原型换成了正式实现（`FTSSearchService`），删掉了原型和方案 B 的分词器，G-02 报告里的复现命令因此过时，代码在 git 历史里还能找到。正式实现的 1 万篇查询 P95 约 9 毫秒（Debug）。
 
 ## 相关
 

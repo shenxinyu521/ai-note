@@ -7,7 +7,7 @@ on:
 
 jobs:
   check:
-    # 需要带 macOS 26+ SDK 的 Xcode。GitHub 托管的镜像跟不上时，换成自己的 Mac 作为 self-hosted runner。
+    # 需要带 macOS 26+ SDK 的 Xcode。仓库是公开的，不要换成 self-hosted runner：陌生人提的 PR 会在那台机器上跑代码。
     runs-on: macos-latest
     timeout-minutes: 30
     steps:
