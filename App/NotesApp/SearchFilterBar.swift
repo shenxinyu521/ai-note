@@ -113,6 +113,8 @@ private struct FilterChip<Options: View>: View {
                     }
                 }
                 .contentShape(Capsule())
+                // 图标、字、箭头合成一个元素，不然旁白把每个都读成一个菜单按钮
+                .accessibilityElement(children: .combine)
             }
             .menuStyle(.button)
             .buttonStyle(.plain)
