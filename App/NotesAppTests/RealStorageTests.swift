@@ -24,6 +24,10 @@ private actor TestRepository: NoteRepository {
     func note(_ id: NoteID) async throws -> Note? { try await base.note(id) }
     func blocks(of note: NoteID) async throws -> [Block] { try await base.blocks(of: note) }
     func backlinks(to note: NoteID) async throws -> [LinkHit] { try await base.backlinks(to: note) }
+    func listItems(in query: NoteQuery, offset: Int, limit: Int?) async throws -> [NoteListItem] {
+        try await base.listItems(in: query, offset: offset, limit: limit)
+    }
+    func noteCounts() async throws -> NoteCounts { try await base.noteCounts() }
     func save(_ notebook: Notebook) async throws { try await base.save(notebook) }
     func create(_ note: Note, blocks: [Block]) async throws { try await base.create(note, blocks: blocks) }
     func update(_ note: Note) async throws {
@@ -40,6 +44,10 @@ private actor TestRepository: NoteRepository {
     func deletePermanently(_ id: NoteID) async throws { try await base.deletePermanently(id) }
     nonisolated func observeNotes(_ query: NoteQuery) -> AsyncStream<[Note]> { base.observeNotes(query) }
     nonisolated func observeBlocks(of note: NoteID) -> AsyncStream<[Block]> { base.observeBlocks(of: note) }
+    nonisolated func observeListItems(_ query: NoteQuery) -> AsyncStream<[NoteListItem]> {
+        base.observeListItems(query)
+    }
+    nonisolated func observeNoteCounts() -> AsyncStream<NoteCounts> { base.observeNoteCounts() }
 }
 
 private func makeDependencies(_ repository: any NoteRepository) -> AppDependencies {

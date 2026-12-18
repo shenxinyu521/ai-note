@@ -85,7 +85,7 @@ struct NoteLibraryTests {
                     try String.fetchAll(db, sql: "SELECT title FROM notes")
                 )
             }
-            #expect(migrations == ["v1", "v99-未来的迁移"])
+            #expect(migrations == ["note-list-preview", "v1", "v99-未来的迁移"])
             #expect(titles == ["新版本写的"])
         }
     }

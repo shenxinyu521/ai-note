@@ -1,4 +1,5 @@
 import GRDB
+import NoteCore
 
 /// 数据库里有 App 不认识的迁移：多半是更新版本的 App 写过这个库。
 /// 这时不能接着用：新版本可能改了表结构的含义，旧代码写进去的数据新版本不一定认。
@@ -66,6 +67,34 @@ enum StoreSchema {
                     CREATE INDEX links_source ON links(sourceBlock);
                     CREATE INDEX links_target ON links(targetNote);
                     """)
+        }
+        // C-22：列表卡片的预览（摘要、第一张图片、手写画布），见 `ListPreviewStore`。
+        // 只建新表，不动 notes、blocks：这两张表上有全文索引的触发器（docs/02 第 5 节）。
+        // 外键开着（.immediate）：每一行都指向一篇存在的笔记，不用做整库的外键检查。
+        migrator.registerMigration("note-list-preview", foreignKeyChecks: .immediate) { db in
+            try db.execute(
+                sql: """
+                    CREATE TABLE note_previews (
+                        noteID BLOB PRIMARY KEY NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
+                        summary TEXT NOT NULL,
+                        firstImage BLOB,
+                        ink BLOB
+                    )
+                    """)
+            // 已有的笔记按现在的块回填，加密笔记存空的。插入语句写死在这里：以后 note_previews 加了列，
+            // 这条迁移在旧库上照样只写这几列（重算规则变了要回填，就再加一条迁移）。
+            let insert = try db.makeStatement(
+                sql: "INSERT INTO note_previews (noteID, summary, firstImage, ink) VALUES (?, ?, ?, ?)")
+            let notes = try Row.fetchAll(db, sql: "SELECT id, isLocked FROM notes")
+            for row in notes {
+                let id: NoteID = row["id"]
+                let isLocked: Bool = row["isLocked"]
+                let preview = isLocked ? NoteListPreview.empty : try ListPreviewStore.compute(db, id)
+                try insert.execute(arguments: [
+                    id, preview.summary, ListPreviewStore.encode(preview.firstImage),
+                    ListPreviewStore.encode(preview.ink),
+                ])
+            }
         }
         return migrator
     }
