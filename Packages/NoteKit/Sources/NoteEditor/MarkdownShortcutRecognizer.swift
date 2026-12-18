@@ -13,9 +13,13 @@ public struct MarkdownShortcutMatch: Equatable, Sendable {
     }
 }
 
-/// 纯函数式行首 Markdown 快捷语法识别器。
-/// 仅在普通段落（`.paragraph`）且调用方已确认 `hasMarkedText() == false` 时触发。
+/// 纯函数式行首 Markdown 快捷语法识别器（docs/04 第 9 节）。
+/// 仅在普通段落（`.paragraph`）且调用方已确认 `hasMarkedText() == false` 时触发，只认半角符号。
+/// 单独一行的 `---` 不在这里：它要等按回车才变成分隔线（`BlockTextView.insertNewline`）。
 public enum MarkdownShortcutRecognizer {
+    /// 最长的前缀（`###### `）有多长，调用方只需要取行首这么多字
+    public static let maxPrefixLength = 7
+
     /// 检查当前段落从行首到光标前的文本是否命中行首快捷语法。
     /// - Parameters:
     ///   - linePrefixBeforeCaret: 当前段落开头到光标位置的子串（不含换行符）。
@@ -27,23 +31,20 @@ public enum MarkdownShortcutRecognizer {
         hasMarkedText: Bool
     ) -> MarkdownShortcutMatch? {
         guard !hasMarkedText, currentKind == .paragraph else { return nil }
+        let length = linePrefixBeforeCaret.utf16.count
         switch linePrefixBeforeCaret {
-        case "# ":
-            return MarkdownShortcutMatch(prefixUTF16Length: 2, targetKind: .heading(level: 1))
-        case "## ":
-            return MarkdownShortcutMatch(prefixUTF16Length: 3, targetKind: .heading(level: 2))
-        case "### ":
-            return MarkdownShortcutMatch(prefixUTF16Length: 4, targetKind: .heading(level: 3))
-        case "- ":
-            return MarkdownShortcutMatch(prefixUTF16Length: 2, targetKind: .bulletItem)
+        case "# ", "## ", "### ", "#### ", "##### ", "###### ":
+            return MarkdownShortcutMatch(prefixUTF16Length: length, targetKind: .heading(level: length - 1))
+        case "- ", "* ":
+            return MarkdownShortcutMatch(prefixUTF16Length: length, targetKind: .bulletItem)
         case "1. ":
-            return MarkdownShortcutMatch(prefixUTF16Length: 3, targetKind: .numberedItem)
-        case "[] ":
-            return MarkdownShortcutMatch(prefixUTF16Length: 3, targetKind: .todo(checked: false))
-        case "[ ] ":
-            return MarkdownShortcutMatch(prefixUTF16Length: 4, targetKind: .todo(checked: false))
+            return MarkdownShortcutMatch(prefixUTF16Length: length, targetKind: .numberedItem)
+        case "[] ", "[ ] ":
+            return MarkdownShortcutMatch(prefixUTF16Length: length, targetKind: .todo(checked: false))
         case "[x] ", "[X] ":
-            return MarkdownShortcutMatch(prefixUTF16Length: 4, targetKind: .todo(checked: true))
+            return MarkdownShortcutMatch(prefixUTF16Length: length, targetKind: .todo(checked: true))
+        case "> ":
+            return MarkdownShortcutMatch(prefixUTF16Length: length, targetKind: .quote)
         default:
             return nil
         }

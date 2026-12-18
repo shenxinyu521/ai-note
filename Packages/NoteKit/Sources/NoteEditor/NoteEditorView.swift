@@ -15,6 +15,15 @@ public final class NoteEditorController {
         textView?.setCurrentParagraphKind(kind)
     }
 
+    /// 执行“格式”菜单里的命令（工具栏的“格式”菜单用），执行完焦点放到正文里。
+    public func perform(_ command: EditorFormatCommand) {
+        guard let textView else { return }
+        if textView.window?.firstResponder !== textView {
+            textView.window?.makeFirstResponder(textView)
+        }
+        textView.perform(command)
+    }
+
     @discardableResult
     public func insertImageBlock(ref: AttachmentRef, image: NSImage? = nil, width: Double? = 420) -> BlockID? {
         textView?.insertImageBlock(ref: ref, image: image, width: width)
@@ -72,6 +81,8 @@ public struct NoteEditorView: NSViewRepresentable {
     public let onLoadMetrics: ((EditorLoadMetrics) -> Void)?
     /// 正文栏的宽度和留白；nil 表示固定留白
     public let column: NoteEditorColumn?
+    /// 正文上面的头部（日期行、标题、标签行），放在文本视图里跟正文一起滚，左右和正文对齐。只在有 `column` 时显示。
+    public let header: AnyView?
 
     public init(
         noteID: NoteID,
@@ -82,7 +93,8 @@ public struct NoteEditorView: NSViewRepresentable {
         onConfirmedChange: @escaping (NoteID, BlockChangeSet, [Block]) -> Void,
         onOpenNoteLink: @escaping (NoteID) -> Void = { _ in },
         onLoadMetrics: ((EditorLoadMetrics) -> Void)? = nil,
-        column: NoteEditorColumn? = nil
+        column: NoteEditorColumn? = nil,
+        header: AnyView? = nil
     ) {
         self.noteID = noteID
         self.blocks = blocks
@@ -93,6 +105,7 @@ public struct NoteEditorView: NSViewRepresentable {
         self.onOpenNoteLink = onOpenNoteLink
         self.onLoadMetrics = onLoadMetrics
         self.column = column
+        self.header = header
     }
 
     public func makeCoordinator() -> Coordinator {
@@ -113,6 +126,7 @@ public struct NoteEditorView: NSViewRepresentable {
         textView.changeEmitDebounce = .milliseconds(300)
         textView.column = column
         scrollView.documentView = textView
+        updateHeader(on: textView)
 
         context.coordinator.textView = textView
         controller?.textView = textView
@@ -135,6 +149,7 @@ public struct NoteEditorView: NSViewRepresentable {
             textView.isEditable = isEditable
         }
         textView.column = column
+        updateHeader(on: textView)
 
         if context.coordinator.loadedNoteID != noteID {
             // 切换笔记前先结束旧笔记的输入会话并立即冲刷未落库的防抖编辑
@@ -163,6 +178,28 @@ public struct NoteEditorView: NSViewRepresentable {
     public static func dismantleNSView(_ nsView: NSScrollView, coordinator: Coordinator) {
         coordinator.cancelPendingMetrics()
         coordinator.textView?.flushPendingConfirmedChange()
+    }
+
+    private func updateHeader(on textView: BlockTextView) {
+        guard let header else {
+            textView.headerView = nil
+            return
+        }
+        let rootView = EditorHeaderHostingView.rootView(for: header) { [weak textView] height in
+            guard let textView, let host = textView.headerView as? EditorHeaderHostingView,
+                host.reportedHeight != height
+            else { return }
+            host.reportedHeight = height
+            textView.headerHeightDidChange()
+        }
+        if let host = textView.headerView as? EditorHeaderHostingView {
+            host.rootView = rootView
+        } else {
+            let host = EditorHeaderHostingView(rootView: rootView)
+            // 大小由编辑器按正文栏定，不让宿主自己加尺寸约束
+            host.sizingOptions = []
+            textView.headerView = host
+        }
     }
 
     private func wireCallbacks(on textView: BlockTextView, coordinator: Coordinator) {
@@ -304,5 +341,42 @@ public struct NoteEditorView: NSViewRepresentable {
                 BlockSignature(id: $0.id, content: $0.content, sortKey: $0.sortKey, parentID: $0.parentID)
             }
         }
+    }
+}
+
+/// 编辑区头部的宿主：SwiftUI 内容按给定的宽度排，排出来多高报给编辑器（`EditorHeaderSizing`），编辑器把正文往下挪。
+@MainActor
+final class EditorHeaderHostingView: NSHostingView<AnyView>, EditorHeaderSizing {
+    var reportedHeight: CGFloat?
+
+    func editorHeaderHeight(forWidth width: CGFloat) -> CGFloat {
+        reportedHeight ?? fittingSize.height
+    }
+
+    /// 头部内容：竖直方向按自己需要的高度排、贴着顶上，高度变了通知编辑器。
+    static func rootView(for header: AnyView, onHeightChange: @escaping @MainActor (CGFloat) -> Void) -> AnyView {
+        AnyView(
+            HeaderHeightReader(content: header, onHeightChange: onHeightChange)
+        )
+    }
+}
+
+private struct HeaderHeightReader: View {
+    let content: AnyView
+    let onHeightChange: @MainActor (CGFloat) -> Void
+
+    var body: some View {
+        content
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .onGeometryChange(for: CGFloat.self) {
+                $0.size.height
+            } action: { height in
+                // 排版过程中不改 AppKit 视图的大小，等这一轮排完
+                Task { @MainActor in
+                    onHeightChange(height.rounded(.up))
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 }

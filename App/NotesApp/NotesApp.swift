@@ -1,6 +1,7 @@
 import AppKit
 import NoteCore
 import NoteDesign
+import NoteEditor
 import SwiftUI
 
 @main
@@ -145,6 +146,11 @@ private struct AppShellCommands: Commands {
             .disabled(model == nil)
         }
 
+        // 格式（docs/04 第 6 节）：换掉系统的“字体”“文本”子菜单，内容和编辑区工具栏的“格式”菜单一样
+        CommandGroup(replacing: .textFormatting) {
+            formatMenu
+        }
+
         CommandMenu("笔记") {
             noteMenu
         }
@@ -200,6 +206,20 @@ private struct AppShellCommands: Commands {
                 .disabled(model == nil)
             }
         #endif
+    }
+
+    @ViewBuilder
+    private var formatMenu: some View {
+        let note = model?.selectedNote
+        let canFormat = note?.kind == .document && note?.isTrashed == false && model?.isLoadingSelectedDetail == false
+        ForEach(Array(EditorFormatCommand.menuSections.enumerated()), id: \.offset) { index, section in
+            if index > 0 { Divider() }
+            ForEach(section, id: \.self) { command in
+                Button(command.title) { BlockTextView.performInKeyWindow(command) }
+                    .keyboardShortcut(command.keyboardShortcut)
+                    .disabled(!canFormat)
+            }
+        }
     }
 
     @ViewBuilder

@@ -32,6 +32,12 @@ public struct EditorLoadMetrics: Equatable, Sendable {
     }
 }
 
+/// 编辑区头部（`BlockTextView.headerView`）告诉编辑器自己在某个宽度下有多高；不实现时按 `fittingSize` 算。
+@MainActor
+public protocol EditorHeaderSizing: AnyObject {
+    func editorHeaderHeight(forWidth width: CGFloat) -> CGFloat
+}
+
 /// 基于 TextKit 2 的单视图块式笔记编辑器核心视图。
 ///
 /// 关键约束：
@@ -47,16 +53,18 @@ public final class BlockTextView: NSTextView {
     public let layoutManagerDelegate = NoteEditorLayoutManagerDelegate()
     public let palette: EditorStylePalette
 
-    private let editorUndoManager = UndoManager()
+    let editorUndoManager = UndoManager()
 
     private var currentNoteID: NoteID = UUID()
     private var baselineBlocks: [Block] = []
     private var preservedMetadata: [BlockID: PreservedBlockMetadata] = [:]
-    private var trailingEmptyBlock: TrailingEmptyBlockState?
-    private var isProgrammaticMutation = false
+    var trailingEmptyBlock: TrailingEmptyBlockState?
+    var isProgrammaticMutation = false
     private var attachmentStore: (any AttachmentStore)?
     private var pendingDebounceTask: Task<Void, Never>?
     private var hasPendingUnflushedChange = false
+    /// 这次文字改动有没有加减换行（段落变了，要重新整理列表的级别和序号）
+    private var editChangesParagraphs = false
 
     /// 每次已确认编辑（`!hasMarkedText()`）完成后触发，回报当前笔记的最小变更集和完整块快照。
     public var onConfirmedChange: ((NoteID, BlockChangeSet, [Block]) -> Void)?
@@ -127,6 +135,10 @@ public final class BlockTextView: NSTextView {
             let number = (self.typingAttributes[.noteListNumber] as? Int) ?? 1
             return (kind, number)
         }
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(scrollerStyleDidChange),
+            name: NSScroller.preferredScrollerStyleDidChangeNotification,
+            object: nil)
 
         configureDefaults(initialHeight: frameRect.height)
     }
@@ -143,18 +155,74 @@ public final class BlockTextView: NSTextView {
         }
     }
 
+    /// 正文上面的头部（日期行、标题、标签行）。放在文本视图里面，跟正文一起滚；正文从头部下面开始。
+    public var headerView: NSView? {
+        didSet {
+            guard headerView !== oldValue else { return }
+            oldValue?.removeFromSuperview()
+            if let headerView { addSubview(headerView) }
+            applyColumn()
+        }
+    }
+
+    /// 头部的高度变了（标签行出现、标题换行）时调用，重新排正文的位置。
+    public func headerHeightDidChange() {
+        applyColumn()
+    }
+
     override public func setFrameSize(_ newSize: NSSize) {
         super.setFrameSize(newSize)
         applyColumn()
     }
 
-    /// 按编辑器现在的宽度算左右留白：正文最宽 `maxTextWidth`，再宽就居中
+    override public func viewDidMoveToSuperview() {
+        super.viewDidMoveToSuperview()
+        applyColumn()
+    }
+
+    @objc private func scrollerStyleDidChange() {
+        applyColumn()
+    }
+
+    /// 正文和头部的左边：按整个编辑区（滚动视图，含滚动条）的宽度算，和编辑区头部的算法一样。
+    /// 不按文本视图自己的宽度算：滚动条设成“始终显示”时文本视图窄一条滚动条，正文会和头部差半条滚动条，
+    /// 滚动条出现、消失时还会左右跳。正文宽度固定成版心宽，不跟着文本视图变（不然滚动条一出现就重新折行）。
     private func applyColumn() {
-        guard let column else { return }
-        let padding = textContainer?.lineFragmentPadding ?? 0
-        let inset = NSSize(
-            width: max(0, column.textLeading(in: bounds.width) - padding), height: column.verticalPadding)
+        guard let column, let container = textContainer else { return }
+        let padding = container.lineFragmentPadding
+        let outerWidth = enclosingScrollView?.frame.width ?? bounds.width
+        let leading = column.textLeading(in: outerWidth)
+        let textWidth = max(0, min(column.maxTextWidth, outerWidth - 2 * leading))
+
+        if container.widthTracksTextView { container.widthTracksTextView = false }
+        let containerSize = NSSize(width: textWidth + 2 * padding, height: CGFloat.greatestFiniteMagnitude)
+        if container.size != containerSize { container.size = containerSize }
+
+        var top = column.verticalPadding
+        if let headerView {
+            let height =
+                (headerView as? EditorHeaderSizing)?.editorHeaderHeight(forWidth: textWidth)
+                ?? headerView.fittingSize.height
+            let frame = NSRect(x: leading, y: 0, width: textWidth, height: height).integral
+            if headerView.frame != frame { headerView.frame = frame }
+            top += height
+        }
+        if headerTopInset != top {
+            headerTopInset = top
+            invalidateTextContainerOrigin()
+        }
+        // 上下留白一样多（NSTextView 只有一个上下留白）；正文的起点另外往下挪到头部下面（`textContainerOrigin`）
+        let inset = NSSize(width: max(0, leading - padding), height: (top + column.verticalPadding) / 2)
         if textContainerInset != inset { textContainerInset = inset }
+    }
+
+    /// 正文离文本视图顶上多远：头部高度加上下留白
+    private var headerTopInset: CGFloat = 0
+
+    override public var textContainerOrigin: NSPoint {
+        let origin = super.textContainerOrigin
+        guard column != nil else { return origin }
+        return NSPoint(x: origin.x, y: headerTopInset)
     }
 
     private func configureDefaults(initialHeight: CGFloat) {
@@ -166,7 +234,11 @@ public final class BlockTextView: NSTextView {
         usesFindBar = true
         drawsBackground = true
         backgroundColor = NoteColor.contentBackground.nsColor
+        // 编辑器的选中色、插入点、链接（docs/04 第 3.2 节）。网址的颜色和下划线、笔记链接的颜色
+        // 由各自的属性给（笔记链接不带下划线），这里只管鼠标指针。
         insertionPointColor = NoteColor.accent.nsColor
+        selectedTextAttributes = [.backgroundColor: NoteColor.textSelection.nsColor]
+        linkTextAttributes = [.cursor: NSCursor.pointingHand]
 
         isAutomaticQuoteSubstitutionEnabled = false
         isAutomaticDashSubstitutionEnabled = false
@@ -235,11 +307,13 @@ public final class BlockTextView: NSTextView {
             typingAttributes = defaultTypingAttributes(
                 for: trailing.kind,
                 blockID: trailing.id,
-                listNumber: trailing.listNumber
+                listNumber: trailing.listNumber,
+                level: trailing.level
             )
-        } else if let first = blocks.first {
-            let kind = EditorBlockKind.from(first.content)
-            typingAttributes = defaultTypingAttributes(for: kind, blockID: first.id)
+        } else if mapped.attributedString.length > 0 {
+            var attrs = mapped.attributedString.attributes(at: 0, effectiveRange: nil)
+            attrs[.attachment] = nil
+            typingAttributes = attrs
         } else {
             typingAttributes = defaultTypingAttributes(for: .paragraph, blockID: UUID())
         }
@@ -314,6 +388,45 @@ public final class BlockTextView: NSTextView {
 
     // MARK: - 文本变更与 Markdown 快捷输入（严格保护 IME 组合态）
 
+    public override func shouldChangeText(in affectedCharRange: NSRange, replacementString: String?) -> Bool {
+        guard super.shouldChangeText(in: affectedCharRange, replacementString: replacementString) else { return false }
+        return noteChange(in: affectedCharRange, replacementString: replacementString)
+    }
+
+    public override func shouldChangeText(inRanges affectedRanges: [NSValue], replacementStrings: [String]?) -> Bool {
+        guard super.shouldChangeText(inRanges: affectedRanges, replacementStrings: replacementStrings) else {
+            return false
+        }
+        for (index, value) in affectedRanges.enumerated() {
+            let replacement = replacementStrings.flatMap { index < $0.count ? $0[index] : nil }
+            guard noteChange(in: value.rangeValue, replacementString: replacement) else { return false }
+        }
+        return true
+    }
+
+    /// 记下这次改动有没有加减换行（段落变了，`handlePostTextChange` 要重新整理块 ID、列表级别和序号）；
+    /// 挡住往分隔线、图片这类没有文字的块里插字（存的时候这些块只认自己的内容，插进去的字会丢）。
+    private func noteChange(in range: NSRange, replacementString: String?) -> Bool {
+        guard !isProgrammaticMutation, let storage = textStorage else { return true }
+        let string = storage.string as NSString
+        let safeRange = NSIntersectionRange(range, NSRange(location: 0, length: string.length))
+        if let replacementString, !replacementString.isEmpty, range.length == 0,
+            !editorUndoManager.isUndoing, !editorUndoManager.isRedoing
+        {
+            let info = paragraphInfo(atUTF16Location: range.location)
+            if info.fullRange.length > 0, !info.kind.isTextEditable {
+                return false
+            }
+        }
+        if replacementString?.contains("\n") == true
+            || (safeRange.length > 0
+                && string.range(of: "\n", options: .literal, range: safeRange).location != NSNotFound)
+        {
+            editChangesParagraphs = true
+        }
+        return true
+    }
+
     public override func didChangeText() {
         super.didChangeText()
         handlePostTextChange()
@@ -325,19 +438,21 @@ public final class BlockTextView: NSTextView {
         // 核心底线：中文输入法（拼音/五笔/手写）组合态期间绝不触发快捷转换或篡改文本。
         guard !hasMarkedText() else { return }
 
+        let paragraphsChanged = editChangesParagraphs
+        editChangesParagraphs = false
         synchronizeTrailingEmptyBlockState()
 
         if tryApplyMarkdownShortcutAtSelection() {
-            renumberOrderedListsIfNeeded()
+            normalizeDocumentStructure()
             scheduleOrEmitConfirmedChange()
             return
         }
 
         ensureCurrentParagraphBlockIDUnique()
-        let caretKind = currentParagraphKind
-        if caretKind == .numberedItem {
-            renumberOrderedListsIfNeeded()
+        if paragraphsChanged {
+            normalizeDocumentStructure()
         }
+        refreshItalicObliquenessAroundSelection()
         scheduleOrEmitConfirmedChange()
     }
 
@@ -358,6 +473,46 @@ public final class BlockTextView: NSTextView {
         return resigned
     }
 
+    // MARK: - 光标和输入
+
+    /// 光标停在段落开头时，接着打的字跟这一段（系统默认取光标前一个字符，也就是上一段的换行）。
+    public override func setSelectedRanges(
+        _ ranges: [NSValue], affinity: NSSelectionAffinity, stillSelecting stillSelectingFlag: Bool
+    ) {
+        super.setSelectedRanges(ranges, affinity: affinity, stillSelecting: stillSelectingFlag)
+        guard !stillSelectingFlag, !isProgrammaticMutation, !hasMarkedText(), ranges.count == 1,
+            ranges[0].rangeValue.length == 0
+        else { return }
+        let caret = ranges[0].rangeValue.location
+        let info = paragraphInfo(atUTF16Location: caret)
+        if caret == info.fullRange.location {
+            refreshTypingAttributes()
+        }
+    }
+
+    public override func insertText(_ string: Any, replacementRange: NSRange) {
+        if !hasMarkedText(), isEditable, replacementRange.location == NSNotFound {
+            moveCaretOutOfNonTextBlockIfNeeded()
+        }
+        super.insertText(string, replacementRange: replacementRange)
+    }
+
+    public override func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
+        if !hasMarkedText(), isEditable, replacementRange.location == NSNotFound {
+            moveCaretOutOfNonTextBlockIfNeeded()
+        }
+        super.setMarkedText(string, selectedRange: selectedRange, replacementRange: replacementRange)
+    }
+
+    /// 光标在分隔线、图片这类没有文字的块上时打字：先在它后面新起一段，字打在新的一段里。
+    private func moveCaretOutOfNonTextBlockIfNeeded() {
+        let selection = selectedRange()
+        guard selection.length == 0 else { return }
+        let info = paragraphInfo(atUTF16Location: selection.location)
+        guard info.fullRange.length > 0, !info.kind.isTextEditable else { return }
+        insertEmptyParagraph(after: info)
+    }
+
     // MARK: - 键盘命令（严格保护 IME 组合态）
 
     public override func insertNewline(_ sender: Any?) {
@@ -370,13 +525,32 @@ public final class BlockTextView: NSTextView {
         let selection = selectedRange()
         let paraInfo = paragraphInfo(atUTF16Location: selection.location)
 
-        // 空的列表或待办行按回车：退回普通段落，不插入多余空行
-        if selection.length == 0,
-            paraInfo.kind.isListLike,
-            paraInfo.contentRange.length == 0
-        {
-            applyParagraphKind(.paragraph, atUTF16Location: paraInfo.fullRange.location, registerUndo: true)
-            return
+        if selection.length == 0 {
+            // 单独一行的 --- 按回车：变成分隔线（docs/04 第 9 节）
+            if paraInfo.kind == .paragraph, selection.location == NSMaxRange(paraInfo.contentRange),
+                let storage = textStorage,
+                (storage.string as NSString).substring(with: paraInfo.contentRange) == "---"
+            {
+                convertToDivider(paraInfo)
+                return
+            }
+            // 光标在分隔线、图片这类没有文字的块上：在它后面新起一段
+            if paraInfo.fullRange.length > 0, !paraInfo.kind.isTextEditable {
+                insertEmptyParagraph(after: paraInfo)
+                return
+            }
+            // 空的列表或待办行按回车：缩进的先往外退一级，顶格的退回普通段落，不插入多余空行
+            if paraInfo.kind.isListLike, paraInfo.contentRange.length == 0 {
+                let level = effectiveLevel(of: paraInfo)
+                if level > 0 {
+                    applyParagraphKind(
+                        paraInfo.kind, level: level - 1, atUTF16Location: paraInfo.fullRange.location,
+                        registerUndo: true, actionName: "减少缩进")
+                } else {
+                    applyParagraphKind(.paragraph, atUTF16Location: paraInfo.fullRange.location, registerUndo: true)
+                }
+                return
+            }
         }
 
         let isAtParagraphEnd = selection.location + selection.length == NSMaxRange(paraInfo.contentRange)
@@ -392,8 +566,12 @@ public final class BlockTextView: NSTextView {
         } else {
             nextKind = paraInfo.kind
         }
+        let nextLevel = nextKind.isListLike ? effectiveLevel(of: paraInfo) : 0
 
+        // 换行本身由系统插入（进撤销栈）；新段落的样式下面自己套，不走 handlePostTextChange
+        isProgrammaticMutation = true
         super.insertNewline(sender)
+        isProgrammaticMutation = false
 
         guard !hasMarkedText() else { return }
         let newCaret = selectedRange().location
@@ -403,16 +581,18 @@ public final class BlockTextView: NSTextView {
         editorUndoManager.disableUndoRegistration()
         let newPara = paragraphInfo(atUTF16Location: newCaret)
         if newPara.fullRange.length > 0 {
-            applyStyleAttributes(kind: nextKind, blockID: newBlockID, to: newPara.fullRange)
+            blockContentStorage.performEditingTransaction {
+                self.applyStyleAttributes(kind: nextKind, blockID: newBlockID, level: nextLevel, to: newPara.fullRange)
+            }
         } else {
-            trailingEmptyBlock = TrailingEmptyBlockState(id: newBlockID, kind: nextKind)
+            trailingEmptyBlock = TrailingEmptyBlockState(id: newBlockID, kind: nextKind, level: nextLevel)
             invalidateParagraphLayout(aroundUTF16Location: newCaret)
         }
-        typingAttributes = defaultTypingAttributes(for: nextKind, blockID: newBlockID)
+        typingAttributes = defaultTypingAttributes(for: nextKind, blockID: newBlockID, level: nextLevel)
         editorUndoManager.enableUndoRegistration()
         isProgrammaticMutation = false
 
-        renumberOrderedListsIfNeeded()
+        normalizeDocumentStructure()
         emitConfirmedChange()
     }
 
@@ -426,15 +606,69 @@ public final class BlockTextView: NSTextView {
         let selection = selectedRange()
         if selection.length == 0 {
             let paraInfo = paragraphInfo(atUTF16Location: selection.location)
-            if selection.location == paraInfo.fullRange.location,
-                paraInfo.kind.resetsToParagraphOnLeadingBackspace
-            {
-                applyParagraphKind(.paragraph, atUTF16Location: paraInfo.fullRange.location, registerUndo: true)
-                return
+            if selection.location == paraInfo.fullRange.location {
+                if paraInfo.kind.resetsToParagraphOnLeadingBackspace {
+                    applyParagraphKind(.paragraph, atUTF16Location: paraInfo.fullRange.location, registerUndo: true)
+                    return
+                }
+                // 上一块是分隔线：删掉分隔线；是图片这类块：先选中它（不把这一段的字并进去，并进去存的时候会丢）
+                if paraInfo.fullRange.location > 0 {
+                    let previous = paragraphInfo(atUTF16Location: paraInfo.fullRange.location - 1)
+                    if previous.kind == .divider {
+                        removeParagraph(previous, actionName: "删除分隔线")
+                        return
+                    }
+                    if !previous.kind.isTextEditable {
+                        setSelectedRange(previous.contentRange)
+                        return
+                    }
+                }
             }
         }
 
         super.deleteBackward(sender)
+    }
+
+    public override func deleteForward(_ sender: Any?) {
+        guard !hasMarkedText(), isEditable, let storage = textStorage else {
+            super.deleteForward(sender)
+            return
+        }
+        let selection = selectedRange()
+        if selection.length == 0 {
+            let paraInfo = paragraphInfo(atUTF16Location: selection.location)
+            if selection.location == NSMaxRange(paraInfo.contentRange), NSMaxRange(paraInfo.fullRange) < storage.length,
+                paraInfo.kind.isTextEditable
+            {
+                let next = paragraphInfo(atUTF16Location: NSMaxRange(paraInfo.fullRange))
+                if next.kind == .divider {
+                    removeParagraph(next, actionName: "删除分隔线")
+                    return
+                }
+                if !next.kind.isTextEditable, next.fullRange.length > 0 {
+                    setSelectedRange(next.contentRange)
+                    return
+                }
+            }
+        }
+        super.deleteForward(sender)
+    }
+
+    /// 列表和待办里 ⇥ / ⇧⇥ 增加、减少缩进（docs/04 第 6 节）；别处是系统的制表符。
+    public override func insertTab(_ sender: Any?) {
+        guard !hasMarkedText(), isEditable, paragraphsInSelection().contains(where: { $0.kind.isListLike }) else {
+            super.insertTab(sender)
+            return
+        }
+        changeIndent(by: 1)
+    }
+
+    public override func insertBacktab(_ sender: Any?) {
+        guard !hasMarkedText(), isEditable, paragraphsInSelection().contains(where: { $0.kind.isListLike }) else {
+            super.insertBacktab(sender)
+            return
+        }
+        changeIndent(by: -1)
     }
 
     // MARK: - 鼠标交互（点击待办勾选框与双向链接）
@@ -458,18 +692,19 @@ public final class BlockTextView: NSTextView {
         guard let fragment = blockLayoutManager.textLayoutFragment(for: point) as? BlockTextLayoutFragment else {
             return false
         }
-        guard case .todo = fragment.decoration,
-            let hitRect = fragment.checkboxHitRect(),
-            hitRect.contains(point)
-        else {
-            return false
+        if case .todo = fragment.decoration, let hitRect = fragment.checkboxHitRect(), hitRect.contains(point) {
+            let utf16Location = blockContentStorage.offset(
+                from: blockContentStorage.documentRange.location,
+                to: fragment.rangeInElement.location
+            )
+            return toggleTodo(atUTF16Location: max(0, utf16Location))
         }
-
-        let utf16Location = blockContentStorage.offset(
-            from: blockContentStorage.documentRange.location,
-            to: fragment.rangeInElement.location
-        )
-        return toggleTodo(atUTF16Location: max(0, utf16Location))
+        if case .todo = fragment.trailingDecoration, let hitRect = fragment.checkboxHitRect(trailing: true),
+            hitRect.contains(point), let trailing = trailingEmptyBlock
+        {
+            return toggleTodo(blockID: trailing.id)
+        }
+        return false
     }
 
     public override func clicked(onLink link: Any, at charIndex: Int) {
@@ -542,8 +777,9 @@ public final class BlockTextView: NSTextView {
             insertLocation = currentPara.fullRange.location
         } else {
             insertLocation = NSMaxRange(currentPara.contentRange)
-            var currentAttrs = palette.baseAttributes(for: currentPara.kind)
-            currentAttrs[.noteBlockID] = currentPara.blockID.uuidString
+            // 新插的换行跟当前段落（块 ID、类型、缩进都一样）
+            var currentAttrs = storage.attributes(at: insertLocation - 1, effectiveRange: nil)
+            currentAttrs[.attachment] = nil
             insertion.append(NSAttributedString(string: "\n", attributes: currentAttrs))
         }
 
@@ -572,6 +808,77 @@ public final class BlockTextView: NSTextView {
         return imageBlockID
     }
 
+    // MARK: - 分隔线
+
+    /// 把一段（内容是 `---` 或空的）变成分隔线，后面新起一段空的正文，光标放过去。块 ID 留给分隔线。
+    func convertToDivider(_ info: ParagraphInfo) {
+        guard let storage = textStorage else { return }
+        var dividerAttrs = palette.baseAttributes(for: .divider)
+        dividerAttrs[.noteBlockID] = info.blockID.uuidString
+        let newParagraphID = UUID()
+
+        let replacement = NSMutableAttributedString(
+            string: NoteEditorDocumentMapper.dividerPlaceholder + "\n", attributes: dividerAttrs)
+        let hasNewline = NSMaxRange(info.fullRange) > NSMaxRange(info.contentRange)
+        var newTrailing = trailingEmptyBlock
+        if hasNewline {
+            var paragraphAttrs = palette.baseAttributes(for: .paragraph)
+            paragraphAttrs[.noteBlockID] = newParagraphID.uuidString
+            replacement.append(NSAttributedString(string: "\n", attributes: paragraphAttrs))
+        } else {
+            // 分隔线是最后一块：新的一段是文档末尾的空段落
+            newTrailing = TrailingEmptyBlockState(id: newParagraphID, kind: .paragraph)
+        }
+        let caret = info.fullRange.location + 2
+        replaceStorageRangeWithUndo(
+            range: info.fullRange.length > 0 ? info.fullRange : NSRange(location: storage.length, length: 0),
+            replacement: replacement,
+            newSelection: NSRange(location: caret, length: 0),
+            newTrailingEmpty: newTrailing,
+            actionName: "插入分隔线"
+        )
+    }
+
+    /// 在这一块后面插一段空的正文，光标放过去。
+    func insertEmptyParagraph(after info: ParagraphInfo) {
+        guard let storage = textStorage else { return }
+        let newParagraphID = UUID()
+        var paragraphAttrs = palette.baseAttributes(for: .paragraph)
+        paragraphAttrs[.noteBlockID] = newParagraphID.uuidString
+        let hasNewline = NSMaxRange(info.fullRange) > NSMaxRange(info.contentRange)
+        if hasNewline {
+            replaceStorageRangeWithUndo(
+                range: NSRange(location: NSMaxRange(info.fullRange), length: 0),
+                replacement: NSAttributedString(string: "\n", attributes: paragraphAttrs),
+                newSelection: NSRange(location: NSMaxRange(info.fullRange), length: 0),
+                newTrailingEmpty: trailingEmptyBlock,
+                actionName: "新起一段"
+            )
+        } else {
+            var attrs = storage.attributes(at: max(0, NSMaxRange(info.contentRange) - 1), effectiveRange: nil)
+            attrs[.attachment] = nil
+            replaceStorageRangeWithUndo(
+                range: NSRange(location: storage.length, length: 0),
+                replacement: NSAttributedString(string: "\n", attributes: attrs),
+                newSelection: NSRange(location: storage.length + 1, length: 0),
+                newTrailingEmpty: TrailingEmptyBlockState(id: newParagraphID, kind: .paragraph),
+                actionName: "新起一段"
+            )
+        }
+    }
+
+    /// 整段删掉（连同它的换行）。
+    private func removeParagraph(_ info: ParagraphInfo, actionName: String) {
+        guard info.fullRange.length > 0 else { return }
+        replaceStorageRangeWithUndo(
+            range: info.fullRange,
+            replacement: NSAttributedString(),
+            newSelection: NSRange(location: info.fullRange.location, length: 0),
+            newTrailingEmpty: trailingEmptyBlock,
+            actionName: actionName
+        )
+    }
+
     // MARK: - Markdown 快捷转换实现
 
     private func tryApplyMarkdownShortcutAtSelection() -> Bool {
@@ -582,7 +889,7 @@ public final class BlockTextView: NSTextView {
         guard info.kind == .paragraph else { return false }
 
         let prefixLength = selection.location - info.fullRange.location
-        guard prefixLength > 0, prefixLength <= 4 else { return false }
+        guard prefixLength > 0, prefixLength <= MarkdownShortcutRecognizer.maxPrefixLength else { return false }
         let prefixRange = NSRange(location: info.fullRange.location, length: prefixLength)
         guard NSMaxRange(prefixRange) <= storage.length else { return false }
 
@@ -633,10 +940,9 @@ public final class BlockTextView: NSTextView {
             let updatedPara = self.paragraphInfo(atUTF16Location: prefixRange.location)
             if updatedPara.fullRange.length > 0 {
                 self.applyStyleAttributes(kind: toKind, blockID: blockID, to: updatedPara.fullRange)
-                self.trailingEmptyBlock =
-                    (updatedPara.fullRange.location == storage.length)
-                    ? TrailingEmptyBlockState(id: blockID, kind: toKind) : nil
+                self.trailingEmptyBlock = previousTrailing
             } else {
+                // 文档末尾的空段落（或空文档）
                 self.trailingEmptyBlock = TrailingEmptyBlockState(id: blockID, kind: toKind)
             }
         }
@@ -685,7 +991,7 @@ public final class BlockTextView: NSTextView {
         invalidateParagraphLayout(aroundUTF16Location: safeLoc)
         isProgrammaticMutation = false
 
-        renumberOrderedListsIfNeeded()
+        normalizeDocumentStructure()
         emitConfirmedChange()
 
         editorUndoManager.setActionName("转换为\(convertedKind.displayName)")
@@ -698,7 +1004,7 @@ public final class BlockTextView: NSTextView {
                 toKind: convertedKind,
                 previousTrailing: restoredTrailing
             )
-            target.renumberOrderedListsIfNeeded()
+            target.normalizeDocumentStructure()
             target.emitConfirmedChange()
         }
     }
@@ -731,47 +1037,55 @@ public final class BlockTextView: NSTextView {
         breakUndoCoalescing()
     }
 
+    /// 改一段的块类型（和列表级别）。`level` 为 nil 时：列表换列表保留级别，别的回到顶格。
     private func applyParagraphKind(
         _ newKind: EditorBlockKind,
+        level: Int? = nil,
         atUTF16Location location: Int,
-        registerUndo: Bool
+        registerUndo: Bool,
+        actionName: String = "更改块样式"
     ) {
         let info = paragraphInfo(atUTF16Location: location)
         let oldKind = info.kind
+        let oldLevel = info.level
+        let newLevel = newKind.isListLike ? max(0, level ?? (oldKind.isListLike ? oldLevel : 0)) : 0
         let blockID = info.blockID
-        guard oldKind != newKind else { return }
+        guard oldKind != newKind || oldLevel != newLevel else { return }
 
         isProgrammaticMutation = true
         blockContentStorage.performEditingTransaction {
             if info.fullRange.length > 0 {
-                self.applyStyleAttributes(kind: newKind, blockID: blockID, to: info.fullRange)
+                self.applyStyleAttributes(kind: newKind, blockID: blockID, level: newLevel, to: info.fullRange)
             } else {
                 let currentNum = self.trailingEmptyBlock?.listNumber ?? 1
-                self.trailingEmptyBlock = TrailingEmptyBlockState(id: blockID, kind: newKind, listNumber: currentNum)
+                self.trailingEmptyBlock = TrailingEmptyBlockState(
+                    id: blockID, kind: newKind, listNumber: currentNum, level: newLevel)
             }
         }
 
-        let caret = selectedRange().location
-        let caretPara = paragraphInfo(atUTF16Location: caret)
+        let caretPara = paragraphInfo(atUTF16Location: selectedRange().location)
         if caretPara.fullRange.location == info.fullRange.location {
-            typingAttributes = defaultTypingAttributes(for: newKind, blockID: blockID)
+            refreshTypingAttributes()
         }
         invalidateParagraphLayout(aroundUTF16Location: info.fullRange.location)
         isProgrammaticMutation = false
 
         if registerUndo {
-            performDiscreteUndoAction(name: "更改块样式") {
+            performDiscreteUndoAction(name: actionName) {
                 self.editorUndoManager.registerUndo(withTarget: self) { target in
-                    target.applyParagraphKind(oldKind, atUTF16Location: info.fullRange.location, registerUndo: true)
+                    target.applyParagraphKind(
+                        oldKind, level: oldLevel, atUTF16Location: info.fullRange.location, registerUndo: true,
+                        actionName: actionName)
                 }
             }
         }
 
-        renumberOrderedListsIfNeeded()
+        normalizeDocumentStructure()
         emitConfirmedChange()
     }
 
-    private func replaceStorageRangeWithUndo(
+    /// 把一段范围换成新的内容（或者同样的字、新的属性），整体进撤销栈：撤销时换回原来的内容、选区和末尾空段落。
+    func replaceStorageRangeWithUndo(
         range: NSRange,
         replacement: NSAttributedString,
         newSelection: NSRange,
@@ -797,14 +1111,11 @@ public final class BlockTextView: NSTextView {
             length: min(newSelection.length, max(0, storage.length - min(newSelection.location, storage.length)))
         )
         setSelectedRange(clampedSelection)
-        if let trailing = newTrailingEmpty {
-            typingAttributes = defaultTypingAttributes(
-                for: trailing.kind,
-                blockID: trailing.id,
-                listNumber: trailing.listNumber
-            )
-        }
+        refreshTypingAttributes()
         invalidateParagraphLayout(aroundUTF16Location: safeRange.location)
+        if newTrailingEmpty != previousTrailing {
+            invalidateParagraphLayout(aroundUTF16Location: storage.length)
+        }
         isProgrammaticMutation = false
 
         let reverseRange = NSRange(location: safeRange.location, length: replacement.length)
@@ -820,27 +1131,30 @@ public final class BlockTextView: NSTextView {
             }
         }
 
-        renumberOrderedListsIfNeeded()
+        normalizeDocumentStructure()
         emitConfirmedChange()
     }
 
     // MARK: - 段落查询、样式应用与编号维护
 
-    private struct ParagraphInfo {
+    struct ParagraphInfo {
         let fullRange: NSRange
         let contentRange: NSRange
         let blockID: BlockID
         let kind: EditorBlockKind
+        /// 列表缩进级别（用户设的；实际显示的级别见 `effectiveLevel(of:)`）
+        let level: Int
     }
 
-    private func paragraphInfo(atUTF16Location location: Int) -> ParagraphInfo {
+    func paragraphInfo(atUTF16Location location: Int) -> ParagraphInfo {
         guard let storage = textStorage else {
             let trailing = trailingEmptyBlock
             return ParagraphInfo(
                 fullRange: NSRange(location: 0, length: 0),
                 contentRange: NSRange(location: 0, length: 0),
                 blockID: trailing?.id ?? UUID(),
-                kind: trailing?.kind ?? .paragraph
+                kind: trailing?.kind ?? .paragraph,
+                level: trailing?.level ?? 0
             )
         }
 
@@ -857,8 +1171,11 @@ public final class BlockTextView: NSTextView {
             let kind =
                 trailingEmptyBlock?.kind
                 ?? EditorBlockKind.decode(typingAttributes[.noteBlockKind] as? String)
+            let level = trailingEmptyBlock?.level ?? (typingAttributes[.noteIndentLevel] as? Int) ?? 0
             let emptyRange = NSRange(location: totalLength, length: 0)
-            return ParagraphInfo(fullRange: emptyRange, contentRange: emptyRange, blockID: blockID, kind: kind)
+            return ParagraphInfo(
+                fullRange: emptyRange, contentRange: emptyRange, blockID: blockID, kind: kind,
+                level: kind.isListLike ? level : 0)
         }
 
         let probeIndex = clamped == totalLength ? totalLength - 1 : clamped
@@ -872,11 +1189,30 @@ public final class BlockTextView: NSTextView {
         let attrs = storage.attributes(at: fullRange.location, effectiveRange: nil)
         let blockID = (attrs[.noteBlockID] as? String).flatMap(UUID.init(uuidString:)) ?? UUID()
         let kind = EditorBlockKind.decode(attrs[.noteBlockKind] as? String)
-        return ParagraphInfo(fullRange: fullRange, contentRange: contentRange, blockID: blockID, kind: kind)
+        let level = kind.isListLike ? ((attrs[.noteIndentLevel] as? Int) ?? 0) : 0
+        return ParagraphInfo(
+            fullRange: fullRange, contentRange: contentRange, blockID: blockID, kind: kind, level: level)
     }
 
     public func paragraphKind(atUTF16Location location: Int) -> EditorBlockKind {
         paragraphInfo(atUTF16Location: location).kind
+    }
+
+    /// 列表实际显示的缩进级别（用户设的级别被前一项限住时会浅一些，见 `ListStructureWalker`）。
+    /// `normalizeDocumentStructure` 让段落样式的缩进始终和实际级别一致，这里从段落样式读。
+    func effectiveLevel(of info: ParagraphInfo) -> Int {
+        guard info.kind.isListLike else { return 0 }
+        let style: NSParagraphStyle?
+        if info.fullRange.length > 0 {
+            style =
+                textStorage?.attribute(.paragraphStyle, at: info.fullRange.location, effectiveRange: nil)
+                as? NSParagraphStyle
+        } else {
+            style = typingAttributes[.paragraphStyle] as? NSParagraphStyle
+        }
+        guard let style else { return info.level }
+        return min(
+            max(Int((style.headIndent / EditorMetrics.listIndent).rounded()) - 1, 0), EditorMetrics.maxIndentLevel)
     }
 
     private func paragraphLocation(for blockID: BlockID) -> Int? {
@@ -894,58 +1230,74 @@ public final class BlockTextView: NSTextView {
         return nil
     }
 
+    /// 一段文字套上块样式后的属性：块的字体、段落样式、颜色，加上原来的行内标记（或给定的 `marks`）。
+    func styledAttributes(
+        from attrs: [NSAttributedString.Key: Any],
+        kind: EditorBlockKind,
+        blockID: BlockID,
+        level: Int,
+        marks: Set<Mark>? = nil
+    ) -> [NSAttributedString.Key: Any] {
+        var result = palette.baseAttributes(for: kind, level: level)
+        result[.noteBlockID] = blockID.uuidString
+        if kind == .numberedItem {
+            result[.noteListNumber] = (attrs[.noteListNumber] as? Int) ?? 1
+        }
+        if kind == .callout, let icon = attrs[.noteCalloutIcon] {
+            result[.noteCalloutIcon] = icon
+        }
+        if let attachment = attrs[.attachment] {
+            result[.attachment] = attachment
+        }
+        palette.applyMarks(marks ?? EditorStylePalette.marks(from: attrs), kind: kind, to: &result)
+        return result
+    }
+
+    /// 给一段范围（整段）套块样式，保留里面的行内标记。
+    func restyle(
+        _ text: NSMutableAttributedString, range: NSRange, kind: EditorBlockKind, blockID: BlockID, level: Int
+    ) {
+        guard range.length > 0, NSMaxRange(range) <= text.length else { return }
+        var runs: [(NSRange, [NSAttributedString.Key: Any])] = []
+        text.enumerateAttributes(in: range, options: []) { attrs, subRange, _ in
+            runs.append((subRange, attrs))
+        }
+        for (subRange, attrs) in runs {
+            text.setAttributes(
+                styledAttributes(from: attrs, kind: kind, blockID: blockID, level: level), range: subRange)
+        }
+        NoteEditorDocumentMapper.applyItalicObliqueness(in: text, range: range)
+    }
+
     /// 将块级样式属性应用到指定段落范围，同时保留段落内的行内标记（如粗体、斜体、链接）。
-    private func applyStyleAttributes(kind: EditorBlockKind, blockID: BlockID, to range: NSRange) {
-        guard let storage = textStorage, range.length > 0, NSMaxRange(range) <= storage.length else { return }
-        let base = palette.baseAttributes(for: kind)
-        let baseFont = palette.baseFont(for: kind)
+    func applyStyleAttributes(kind: EditorBlockKind, blockID: BlockID, level: Int = 0, to range: NSRange) {
+        guard let storage = textStorage else { return }
+        restyle(storage, range: range, kind: kind, blockID: blockID, level: level)
+    }
 
-        storage.addAttribute(.noteBlockID, value: blockID.uuidString, range: range)
-        if let paragraphStyle = base[.paragraphStyle] {
-            storage.addAttribute(.paragraphStyle, value: paragraphStyle, range: range)
+    /// 打字用的属性跟光标所在的段落：段落开头取这一段第一个字，段落中间取光标前一个字，末尾空段落按它的块类型。
+    func refreshTypingAttributes() {
+        guard let storage = textStorage else { return }
+        let caret = selectedRange().location
+        let info = paragraphInfo(atUTF16Location: caret)
+        if info.fullRange.length == 0 {
+            var attrs = defaultTypingAttributes(
+                for: info.kind, blockID: info.blockID, listNumber: trailingEmptyBlock?.listNumber ?? 1,
+                level: info.level)
+            if info.kind.isListLike, let style = typingAttributes[.paragraphStyle],
+                (typingAttributes[.noteBlockID] as? String) == info.blockID.uuidString
+            {
+                // 实际级别（`normalizeDocumentStructure` 算好的）
+                attrs[.paragraphStyle] = style
+            }
+            typingAttributes = attrs
+            return
         }
-        if let fg = base[.foregroundColor] {
-            storage.addAttribute(.foregroundColor, value: fg, range: range)
-        }
-
-        // 先基于旧 .noteBlockKind 识别真实行内粗体/斜体，再写入新 .noteBlockKind，避免把标题基础加粗误转成行内 Mark.bold
-        storage.enumerateAttributes(in: range, options: []) { attrs, subRange, _ in
-            let isInlineCode = (attrs[.noteInlineCode] as? Bool) == true
-            if !isInlineCode {
-                var marks: Set<Mark> = []
-                if let currentFont = attrs[.font] as? NSFont {
-                    let oldKind = EditorBlockKind.decode(attrs[.noteBlockKind] as? String)
-                    let oldBaseTraits = palette.baseFont(for: oldKind).fontDescriptor.symbolicTraits
-                    let traits = currentFont.fontDescriptor.symbolicTraits
-                    if traits.contains(.bold) && !oldBaseTraits.contains(.bold) { marks.insert(.bold) }
-                    if traits.contains(.italic) && !oldBaseTraits.contains(.italic) { marks.insert(.italic) }
-                }
-                let updatedFont = palette.inlineFont(base: baseFont, marks: marks)
-                storage.addAttribute(.font, value: updatedFont, range: subRange)
-            }
-
-            if attrs[.noteLinkTarget] != nil {
-                storage.addAttribute(.foregroundColor, value: NoteColor.accent.nsColor, range: subRange)
-            }
-
-            let hasInlineStrike = (attrs[.noteInlineStrikethrough] as? Bool) == true
-            if case .todo(checked: true) = kind {
-                storage.addAttribute(.strikethroughStyle, value: NSUnderlineStyle.single.rawValue, range: subRange)
-                storage.addAttribute(.strikethroughColor, value: NoteColor.secondaryText.nsColor, range: subRange)
-            } else if !hasInlineStrike {
-                storage.removeAttribute(.strikethroughStyle, range: subRange)
-                storage.removeAttribute(.strikethroughColor, range: subRange)
-            }
-
-            if attrs[.noteHighlightColor] == nil && !isInlineCode {
-                if let bg = base[.backgroundColor] {
-                    storage.addAttribute(.backgroundColor, value: bg, range: subRange)
-                } else {
-                    storage.removeAttribute(.backgroundColor, range: subRange)
-                }
-            }
-        }
-        storage.addAttribute(.noteBlockKind, value: kind.encodedValue, range: range)
+        let index = caret > info.fullRange.location ? caret - 1 : caret
+        guard index < storage.length else { return }
+        var attrs = storage.attributes(at: index, effectiveRange: nil)
+        attrs[.attachment] = nil
+        typingAttributes = attrs
     }
 
     private func synchronizeTrailingEmptyBlockState() {
@@ -955,7 +1307,8 @@ public final class BlockTextView: NSTextView {
             if trailingEmptyBlock == nil {
                 let id = (typingAttributes[.noteBlockID] as? String).flatMap(UUID.init(uuidString:)) ?? UUID()
                 let kind = EditorBlockKind.decode(typingAttributes[.noteBlockKind] as? String)
-                trailingEmptyBlock = TrailingEmptyBlockState(id: id, kind: kind)
+                trailingEmptyBlock = TrailingEmptyBlockState(
+                    id: id, kind: kind, level: (typingAttributes[.noteIndentLevel] as? Int) ?? 0)
             }
         } else if nsString.character(at: nsString.length - 1) != 0x0A {
             trailingEmptyBlock = nil
@@ -987,71 +1340,142 @@ public final class BlockTextView: NSTextView {
         }
 
         guard hasDuplicate else { return }
+        let newID = UUID().uuidString
         isProgrammaticMutation = true
         editorUndoManager.disableUndoRegistration()
         blockContentStorage.performEditingTransaction {
-            storage.addAttribute(.noteBlockID, value: UUID().uuidString, range: current.fullRange)
+            storage.addAttribute(.noteBlockID, value: newID, range: current.fullRange)
         }
+        typingAttributes[.noteBlockID] = newID
         editorUndoManager.enableUndoRegistration()
         isProgrammaticMutation = false
     }
 
-    /// 动态刷新连续有序列表的 `.noteListNumber` 属性，只更新数值变化的段落，不污染撤销栈。
+    /// 兼容旧名字：整理文档结构（见 `normalizeDocumentStructure`）。
     public func renumberOrderedListsIfNeeded() {
+        normalizeDocumentStructure()
+    }
+
+    /// 整理整篇文档的结构，不进撤销栈（结果完全由段落的类型和用户设的级别决定，撤销、重做之后重新算一遍就对了）：
+    /// - 重复的块 ID（粘贴多段、拆段）后面的换新的；
+    /// - 列表的实际缩进级别（段落样式）和有序列表序号按 `ListStructureWalker` 重算，和存的时候算父块的规则一样。
+    public func normalizeDocumentStructure() {
         guard let storage = textStorage else { return }
         let nsString = storage.string as NSString
-        var cursor = 0
-        var run = 0
-        var updates: [(NSRange, Int)] = []
+        var walker = ListStructureWalker()
+        var seenIDs: Set<String> = []
+        var idFixes: [NSRange] = []
+        var styleFixes: [(NSRange, Any)] = []
+        var numberFixes: [(NSRange, Int)] = []
 
+        var cursor = 0
+        var index = 0
         while cursor < nsString.length {
             let fullRange = nsString.paragraphRange(for: NSRange(location: cursor, length: 0))
-            let kind = EditorBlockKind.decode(
-                storage.attribute(.noteBlockKind, at: fullRange.location, effectiveRange: nil) as? String
-            )
-            if kind == .numberedItem {
-                run += 1
-                let currentNum = storage.attribute(.noteListNumber, at: fullRange.location, effectiveRange: nil) as? Int
-                if currentNum != run {
-                    updates.append((fullRange, run))
-                }
+            let attrs = storage.attributes(at: fullRange.location, effectiveRange: nil)
+            let kind = EditorBlockKind.decode(attrs[.noteBlockKind] as? String)
+            let item = walker.next(
+                index: index, kind: kind, requestedLevel: (attrs[.noteIndentLevel] as? Int) ?? 0)
+
+            if let id = attrs[.noteBlockID] as? String, seenIDs.insert(id).inserted {
+                // 第一次出现的留着
             } else {
-                run = 0
+                idFixes.append(fullRange)
+            }
+            if kind.isListLike, let expected = palette.baseAttributes(for: kind, level: item.level)[.paragraphStyle],
+                let current = attrs[.paragraphStyle] as? NSParagraphStyle, !current.isEqual(expected)
+            {
+                styleFixes.append((fullRange, expected))
+            }
+            if kind == .numberedItem, (attrs[.noteListNumber] as? Int) != item.number {
+                numberFixes.append((fullRange, item.number))
             }
             cursor = NSMaxRange(fullRange)
+            index += 1
         }
 
-        if var trailing = trailingEmptyBlock, trailing.kind == .numberedItem {
-            let expected = run + 1
-            if trailing.listNumber != expected {
-                trailing.listNumber = expected
+        // 文档末尾的空段落（最后一个换行之后）
+        var trailingChanged = false
+        let endsWithEmptyParagraph = nsString.length == 0 || nsString.character(at: nsString.length - 1) == 0x0A
+        if endsWithEmptyParagraph, var trailing = trailingEmptyBlock, trailing.kind.isListLike {
+            let item = walker.next(index: index, kind: trailing.kind, requestedLevel: trailing.level)
+            if trailing.listNumber != item.number {
+                trailing.listNumber = item.number
                 trailingEmptyBlock = trailing
-                typingAttributes[.noteListNumber] = expected
-                invalidateParagraphLayout(aroundUTF16Location: nsString.length)
+                trailingChanged = true
+            }
+            if selectedRange().location == nsString.length,
+                (typingAttributes[.noteBlockID] as? String) == trailing.id.uuidString,
+                let expected = palette.baseAttributes(for: trailing.kind, level: item.level)[.paragraphStyle]
+            {
+                if let current = typingAttributes[.paragraphStyle] as? NSParagraphStyle, !current.isEqual(expected) {
+                    typingAttributes[.paragraphStyle] = expected
+                    trailingChanged = true
+                }
+                if trailing.kind == .numberedItem {
+                    typingAttributes[.noteListNumber] = item.number
+                }
             }
         }
 
-        guard !updates.isEmpty else { return }
+        if !idFixes.isEmpty || !styleFixes.isEmpty || !numberFixes.isEmpty {
+            isProgrammaticMutation = true
+            editorUndoManager.disableUndoRegistration()
+            blockContentStorage.performEditingTransaction {
+                for range in idFixes {
+                    storage.addAttribute(.noteBlockID, value: UUID().uuidString, range: range)
+                }
+                for (range, style) in styleFixes {
+                    storage.addAttribute(.paragraphStyle, value: style, range: range)
+                }
+                for (range, number) in numberFixes {
+                    storage.addAttribute(.noteListNumber, value: number, range: range)
+                }
+            }
+            editorUndoManager.enableUndoRegistration()
+            if !idFixes.isEmpty || !styleFixes.isEmpty {
+                refreshTypingAttributes()
+            }
+            isProgrammaticMutation = false
+            for (range, _) in numberFixes {
+                invalidateParagraphLayout(aroundUTF16Location: range.location)
+            }
+        }
+        if trailingChanged {
+            invalidateParagraphLayout(aroundUTF16Location: nsString.length)
+        }
+    }
+
+    /// 光标所在段落里有斜体时，重新给中文加倾斜（打字、输入法上屏之后）。不进撤销栈：倾斜完全由斜体标记决定。
+    private func refreshItalicObliquenessAroundSelection() {
+        guard let storage = textStorage, storage.length > 0 else { return }
+        let info = paragraphInfo(atUTF16Location: selectedRange().location)
+        guard info.fullRange.length > 0 else { return }
+        var needsUpdate = false
+        storage.enumerateAttributes(in: info.fullRange) { attrs, _, stop in
+            if attrs[.noteItalic] != nil || attrs[.obliqueness] != nil {
+                needsUpdate = true
+                stop.pointee = true
+            }
+        }
+        guard needsUpdate else { return }
         isProgrammaticMutation = true
         editorUndoManager.disableUndoRegistration()
         blockContentStorage.performEditingTransaction {
-            for (range, number) in updates {
-                storage.addAttribute(.noteListNumber, value: number, range: range)
-            }
-        }
-        for (range, _) in updates {
-            invalidateParagraphLayout(aroundUTF16Location: range.location)
+            NoteEditorDocumentMapper.applyItalicObliqueness(in: storage, range: info.fullRange)
         }
         editorUndoManager.enableUndoRegistration()
         isProgrammaticMutation = false
     }
 
-    private func invalidateParagraphLayout(aroundUTF16Location utf16Location: Int) {
+    func invalidateParagraphLayout(aroundUTF16Location utf16Location: Int) {
         let docStart = blockContentStorage.documentRange.location
         let docEnd = blockContentStorage.documentRange.endLocation
         let length = textStorage?.length ?? 0
         let clamped = min(max(utf16Location, 0), length)
-        if let start = blockContentStorage.location(docStart, offsetBy: clamped) {
+        // 末尾空段落排在最后一段的片段里，往前挪一个字符才能碰到那个片段
+        let probe = clamped == length && length > 0 ? length - 1 : clamped
+        if let start = blockContentStorage.location(docStart, offsetBy: probe) {
             let end = blockContentStorage.location(start, offsetBy: 1) ?? docEnd
             if let range = NSTextRange(location: start, end: end) {
                 blockLayoutManager.invalidateLayout(for: range)
@@ -1064,12 +1488,13 @@ public final class BlockTextView: NSTextView {
         needsDisplay = true
     }
 
-    private func defaultTypingAttributes(
+    func defaultTypingAttributes(
         for kind: EditorBlockKind,
         blockID: BlockID,
-        listNumber: Int = 1
+        listNumber: Int = 1,
+        level: Int = 0
     ) -> [NSAttributedString.Key: Any] {
-        var attrs = palette.baseAttributes(for: kind)
+        var attrs = palette.baseAttributes(for: kind, level: level)
         attrs[.noteBlockID] = blockID.uuidString
         if kind == .numberedItem {
             attrs[.noteListNumber] = listNumber
@@ -1094,7 +1519,7 @@ public final class BlockTextView: NSTextView {
         }
     }
 
-    private func emitConfirmedChange() {
+    func emitConfirmedChange() {
         let (blocks, changeSet) = currentBlocksAndChangeSet()
         guard !changeSet.isEmpty else { return }
         onConfirmedChange?(currentNoteID, changeSet, blocks)

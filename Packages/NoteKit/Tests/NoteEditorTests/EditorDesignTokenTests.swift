@@ -67,6 +67,9 @@ struct EditorDesignTokenTests {
         expectFont(palette.h1Font, is: .heading1)
         expectFont(palette.h2Font, is: .heading2)
         expectFont(palette.h3Font, is: .heading3)
+        expectFont(palette.baseFont(for: .heading(level: 4)), is: .heading4)
+        expectFont(palette.baseFont(for: .heading(level: 5)), is: .heading5)
+        expectFont(palette.baseFont(for: .heading(level: 6)), is: .heading6)
         expectFont(palette.codeFont, is: .editorCode)
         expectFont(palette.listMarkerFont, is: .listMarker)
         #expect(palette.mathFont.pointSize == NoteFont.editorBody.nsFont.pointSize)
@@ -82,8 +85,9 @@ struct EditorDesignTokenTests {
         expectColor(palette.baseAttributes(for: .heading(level: 1))[.foregroundColor], is: .primaryText, "标题")
         expectColor(palette.baseAttributes(for: .quote)[.foregroundColor], is: .secondaryText, "引用")
         let checked = palette.baseAttributes(for: .todo(checked: true))
-        expectColor(checked[.foregroundColor], is: .secondaryText, "勾上的待办")
-        expectColor(checked[.strikethroughColor], is: .secondaryText, "勾上的待办的删除线")
+        expectColor(checked[.foregroundColor], is: .tertiaryText, "勾上的待办")
+        expectColor(checked[.strikethroughColor], is: .tertiaryText, "勾上的待办的删除线")
+        expectColor(palette.baseAttributes(for: .heading(level: 6))[.foregroundColor], is: .secondaryText, "标题 6")
         expectColor(palette.baseAttributes(for: .code)[.backgroundColor], is: .codeBackground, "代码块底色")
         expectColor(palette.baseAttributes(for: .callout)[.backgroundColor], is: .blockBackground, "提示块底色")
     }
@@ -118,7 +122,9 @@ struct EditorDesignTokenTests {
         ]
         let textView = makeTextView(blocks: blocks, noteID: noteID)
 
-        expectColor(try attributes(of: "代码", in: textView)[.backgroundColor], is: .codeBackground, "行内代码底色")
+        // 行内代码、高亮的底色由片段画成圆角（`.noteRoundedBackground`），不用系统的直角 `.backgroundColor`
+        expectColor(
+            try attributes(of: "代码", in: textView)[.noteRoundedBackground], is: .codeBackground, "行内代码底色")
         expectFont(try #require(try attributes(of: "代码", in: textView)[.font] as? NSFont), is: .editorCode)
         expectColor(try attributes(of: "网址", in: textView)[.foregroundColor], is: .link, "网址")
         expectColor(try attributes(of: "笔记链接", in: textView)[.foregroundColor], is: .accent, "笔记链接")
@@ -128,7 +134,7 @@ struct EditorDesignTokenTests {
             ("粉高亮", .highlightPink), ("红高亮", .highlightPink), ("紫高亮", .highlight),
         ]
         for (text, token) in highlights {
-            expectColor(try attributes(of: text, in: textView)[.backgroundColor], is: token, text)
+            expectColor(try attributes(of: text, in: textView)[.noteRoundedBackground], is: token, text)
         }
 
         // 颜色名是用户数据：认不出来的 purple 也原样存回去，不会变成 yellow
@@ -144,6 +150,6 @@ struct EditorDesignTokenTests {
 
         // 勾上待办：删除线颜色取自 NoteColor
         #expect(textView.toggleTodo(blockID: blocks[1].id))
-        expectColor(try attributes(of: "待办", in: textView)[.strikethroughColor], is: .secondaryText, "勾上后的删除线")
+        expectColor(try attributes(of: "待办", in: textView)[.strikethroughColor], is: .tertiaryText, "勾上后的删除线")
     }
 }

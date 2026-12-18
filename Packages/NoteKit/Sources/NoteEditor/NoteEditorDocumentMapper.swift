@@ -28,11 +28,44 @@ public struct TrailingEmptyBlockState: Equatable, Sendable {
     public var id: BlockID
     public var kind: EditorBlockKind
     public var listNumber: Int
+    /// 列表缩进级别（0 是顶格）
+    public var level: Int
 
-    public init(id: BlockID, kind: EditorBlockKind, listNumber: Int = 1) {
+    public init(id: BlockID, kind: EditorBlockKind, listNumber: Int = 1, level: Int = 0) {
         self.id = id
         self.kind = kind
         self.listNumber = listNumber
+        self.level = kind.isListLike ? level : 0
+    }
+}
+
+/// 列表的层级和序号：按文档顺序一段一段喂进来，算出每段实际的缩进级别、有序列表的序号和父块。
+///
+/// - 不是列表的段落把列表断开，序号从 1 重新数。
+/// - 缩进最多比上一个列表项深一级（第一个列表项只能顶格），超出的按能到的最深一级算。
+/// - 序号按级别分开数：缩进进去的子列表从 1 数，回到上一级接着数；同一级中间夹着无序列表或待办时重新数。
+struct ListStructureWalker {
+    struct Item: Equatable {
+        let level: Int
+        let number: Int
+        /// 父块（上一级最近的列表项）在喂进来的顺序里的下标
+        let parentIndex: Int?
+    }
+
+    /// 每一级最近的列表项的下标，和这一级的有序列表数到几了
+    private var levels: [(index: Int, count: Int)] = []
+
+    mutating func next(index: Int, kind: EditorBlockKind, requestedLevel: Int) -> Item {
+        guard kind.isListLike else {
+            levels.removeAll()
+            return Item(level: 0, number: 1, parentIndex: nil)
+        }
+        let level = min(max(requestedLevel, 0), levels.count, EditorMetrics.maxIndentLevel)
+        let previousCount = level < levels.count ? levels[level].count : 0
+        levels.removeSubrange(level..<levels.count)
+        let count = kind == .numberedItem ? previousCount + 1 : 0
+        levels.append((index, count))
+        return Item(level: level, number: max(count, 1), parentIndex: level > 0 ? levels[level - 1].index : nil)
     }
 }
 
@@ -79,7 +112,7 @@ public struct MappedEditorDocument {
 /// `[NoteCore.Block]` 与 TextKit 2 `NSAttributedString` 的双向映射及最小 `BlockChangeSet` 差分计算。
 @MainActor
 public enum NoteEditorDocumentMapper {
-    private static let dividerPlaceholder = "\u{200B}"
+    static let dividerPlaceholder = "\u{200B}"
     private static let codeLineSeparator = "\u{2028}"
     private static let attachmentCharacter: unichar = 0xFFFC
 
@@ -93,25 +126,27 @@ public enum NoteEditorDocumentMapper {
         let output = NSMutableAttributedString()
         output.beginEditing()
 
+        // 父块在前、紧跟着子块（和存储层、列表预览的顺序一样）
+        let blocks = NoteListPreview.documentOrder(blocks, id: \.id, parentID: \.parentID, sortKey: \.sortKey)
         var metadata: [BlockID: PreservedBlockMetadata] = [:]
         metadata.reserveCapacity(blocks.count)
 
-        var numberedRun = 0
+        var walker = ListStructureWalker()
+        var listLevels: [BlockID: Int] = [:]
         var trailingEmpty: TrailingEmptyBlockState?
 
         for (index, block) in blocks.enumerated() {
             let kind = EditorBlockKind.from(block.content)
-            if kind == .numberedItem {
-                numberedRun += 1
-            } else {
-                numberedRun = 0
-            }
+            // 列表项的父块也是列表项时，缩进一级
+            let requestedLevel = block.parentID.flatMap { listLevels[$0] }.map { $0 + 1 } ?? 0
+            let list = walker.next(index: index, kind: kind, requestedLevel: requestedLevel)
+            if kind.isListLike { listLevels[block.id] = list.level }
 
             var blockMeta = PreservedBlockMetadata(parentID: block.parentID)
-            var baseAttrs = palette.baseAttributes(for: kind)
+            var baseAttrs = palette.baseAttributes(for: kind, level: list.level)
             baseAttrs[.noteBlockID] = block.id.uuidString
             if kind == .numberedItem {
-                baseAttrs[.noteListNumber] = numberedRun
+                baseAttrs[.noteListNumber] = list.number
             }
             if case .callout(let icon, _) = block.content {
                 blockMeta.calloutIcon = icon
@@ -191,7 +226,8 @@ public enum NoteEditorDocumentMapper {
                 trailingEmpty = TrailingEmptyBlockState(
                     id: block.id,
                     kind: kind,
-                    listNumber: kind == .numberedItem ? numberedRun : 1
+                    listNumber: list.number,
+                    level: list.level
                 )
             }
 
@@ -200,6 +236,7 @@ public enum NoteEditorDocumentMapper {
             }
         }
 
+        applyItalicObliqueness(in: output, range: NSRange(location: 0, length: output.length))
         output.endEditing()
         return MappedEditorDocument(
             attributedString: output,
@@ -285,69 +322,70 @@ public enum NoteEditorDocumentMapper {
         palette: EditorStylePalette,
         to output: NSMutableAttributedString
     ) {
-        guard !richText.runs.isEmpty else { return }
-        let baseFont = palette.baseFont(for: kind)
-
         for run in richText.runs where !run.text.isEmpty {
             if run.marks.isEmpty {
                 output.append(NSAttributedString(string: run.text, attributes: baseAttributes))
                 continue
             }
-
             var attrs = baseAttributes
-            let font = palette.inlineFont(base: baseFont, marks: run.marks)
-            if font !== baseFont {
-                attrs[.font] = font
-            }
-            if run.marks.contains(.code) {
-                attrs[.noteInlineCode] = true
-                attrs[.backgroundColor] = NoteColor.codeBackground.nsColor
-            }
-            if run.marks.contains(.underline) {
-                attrs[.underlineStyle] = NSUnderlineStyle.single.rawValue
-            }
-            if run.marks.contains(.strikethrough) {
-                attrs[.strikethroughStyle] = NSUnderlineStyle.single.rawValue
-                attrs[.noteInlineStrikethrough] = true
-            }
-            for mark in run.marks {
-                switch mark {
-                case .highlight(let colorName):
-                    attrs[.noteHighlightColor] = colorName
-                    attrs[.backgroundColor] = highlightColor(named: colorName).nsColor
-                case .link(let url):
-                    attrs[.link] = url
-                    attrs[.foregroundColor] = NoteColor.link.nsColor
-                case .noteLink(let targetNoteID, let targetBlockID):
-                    attrs[.noteLinkTarget] = EditorNoteLinkCodec.encodeTarget(
-                        noteID: targetNoteID,
-                        blockID: targetBlockID
-                    )
-                    if let url = EditorNoteLinkCodec.url(for: targetNoteID, blockID: targetBlockID) {
-                        attrs[.link] = url
-                    }
-                    attrs[.foregroundColor] = NoteColor.accent.nsColor
-                    attrs[.underlineStyle] = NSUnderlineStyle.single.rawValue
-                case .tag(let name):
-                    attrs[.noteTag] = name
-                    attrs[.foregroundColor] = NoteColor.accent.nsColor
-                case .bold, .italic, .underline, .strikethrough, .code:
-                    break
-                }
-            }
+            palette.applyMarks(run.marks, kind: kind, to: &attrs)
             output.append(NSAttributedString(string: run.text, attributes: attrs))
         }
     }
 
-    /// 数据里的高亮颜色名（`Mark.highlight(color:)`，用户数据，原样存回去）对应的界面颜色。认不出来的名字按黄色显示。
-    private static func highlightColor(named name: String) -> NoteColor {
-        switch name.lowercased() {
-        case "green": .highlightGreen
-        case "blue": .highlightBlue
-        case "pink", "red": .highlightPink
-        default: .highlight
+    /// 斜体里的中日韩文字加倾斜（苹方没有斜体，docs/04 第 3.4 节），别的文字去掉倾斜（英文用 SF Pro 的真斜体）。
+    /// 范围里既没有斜体也没有倾斜时什么都不改，打字时每次只查当前段落。
+    public static func applyItalicObliqueness(in text: NSMutableAttributedString, range: NSRange) {
+        let range = NSIntersectionRange(range, NSRange(location: 0, length: text.length))
+        guard range.length > 0 else { return }
+        var touched = false
+        text.enumerateAttributes(in: range) { attrs, _, stop in
+            if attrs[.noteItalic] != nil || attrs[.obliqueness] != nil {
+                touched = true
+                stop.pointee = true
+            }
+        }
+        guard touched else { return }
+
+        text.removeAttribute(.obliqueness, range: range)
+        let string = text.string as NSString
+        text.enumerateAttribute(.noteItalic, in: range) { value, italicRange, _ in
+            guard (value as? Bool) == true else { return }
+            var cursor = italicRange.location
+            let end = NSMaxRange(italicRange)
+            while cursor < end {
+                let found = string.rangeOfCharacter(
+                    from: cjkCharacters, range: NSRange(location: cursor, length: end - cursor))
+                guard found.location != NSNotFound else { break }
+                var runEnd = NSMaxRange(found)
+                while runEnd < end {
+                    let next = string.rangeOfCharacter(
+                        from: cjkCharacters, options: .anchored, range: NSRange(location: runEnd, length: end - runEnd))
+                    guard next.location != NSNotFound else { break }
+                    runEnd = NSMaxRange(next)
+                }
+                text.addAttribute(
+                    .obliqueness, value: NoteFont.italicObliqueness,
+                    range: NSRange(location: found.location, length: runEnd - found.location))
+                cursor = runEnd
+            }
         }
     }
+
+    /// 中日韩文字和全角标点（苹方、冬青黑体这类没有斜体的字体显示的字）
+    private static let cjkCharacters: CharacterSet = {
+        var set = CharacterSet()
+        let ranges: [ClosedRange<UInt32>] = [
+            0x2E80...0x2FDF, 0x3000...0x33FF, 0x3400...0x4DBF, 0x4E00...0x9FFF, 0xAC00...0xD7AF, 0xF900...0xFAFF,
+            0xFE30...0xFE4F, 0xFF00...0xFFEF, 0x20000...0x2FA1F,
+        ]
+        for range in ranges {
+            if let lower = Unicode.Scalar(range.lowerBound), let upper = Unicode.Scalar(range.upperBound) {
+                set.insert(charactersIn: lower...upper)
+            }
+        }
+        return set
+    }()
 
     private static func extractRawDescriptors(
         from attributedString: NSAttributedString,
@@ -363,7 +401,7 @@ public enum NoteEditorDocumentMapper {
             if let trailing = trailingEmptyBlock {
                 let meta = metadata[trailing.id]
                 let content = emptyContent(for: trailing.kind, metadata: meta)
-                return [ExtractedDescriptor(id: trailing.id, content: content, parentID: meta?.parentID)]
+                return [ExtractedDescriptor(id: trailing.id, content: content, parentID: nil)]
             }
             if baseline.isEmpty {
                 return []
@@ -395,14 +433,15 @@ public enum NoteEditorDocumentMapper {
             }
         }
 
-        var results: [ExtractedDescriptor] = []
-        results.reserveCapacity(paragraphs.count)
+        var collected: [(id: BlockID, kind: EditorBlockKind, level: Int, content: BlockContent)] = []
+        collected.reserveCapacity(paragraphs.count)
         var seenIDs: Set<BlockID> = []
         seenIDs.reserveCapacity(paragraphs.count)
 
         for (contentRange, fullRange) in paragraphs {
             let blockID: BlockID
             let kind: EditorBlockKind
+            let level: Int
             let calloutIconAttr: String?
 
             if fullRange.length > 0 {
@@ -414,30 +453,50 @@ public enum NoteEditorDocumentMapper {
                     blockID = UUID()
                 }
                 kind = EditorBlockKind.decode(attrs[.noteBlockKind] as? String)
+                level = (attrs[.noteIndentLevel] as? Int) ?? 0
                 calloutIconAttr = attrs[.noteCalloutIcon] as? String
             } else if let trailing = trailingEmptyBlock, !seenIDs.contains(trailing.id) {
                 blockID = trailing.id
                 kind = trailing.kind
+                level = trailing.level
                 calloutIconAttr = nil
             } else {
                 blockID = UUID()
                 kind = trailingEmptyBlock?.kind ?? .paragraph
+                level = trailingEmptyBlock?.level ?? 0
                 calloutIconAttr = nil
             }
             seenIDs.insert(blockID)
 
-            let meta = metadata[blockID]
             let content = extractContent(
                 kind: kind,
                 contentRange: contentRange,
                 attributedString: attributedString,
                 calloutIconAttr: calloutIconAttr,
-                metadata: meta,
+                metadata: metadata[blockID],
                 palette: palette
             )
-            results.append(ExtractedDescriptor(id: blockID, content: content, parentID: meta?.parentID))
+            collected.append((blockID, kind, level, content))
         }
 
+        // 父块：缩进的列表项挂在上一级最近的列表项下面；别的块保留原来的父块（M2 的折叠块、表格），
+        // 但原来挂在列表项下面、现在不缩进或者不再是列表的，改回顶层。
+        let listItemIDs = Set(collected.lazy.filter { $0.kind.isListLike }.map(\.id))
+        var walker = ListStructureWalker()
+        var results: [ExtractedDescriptor] = []
+        results.reserveCapacity(collected.count)
+        for (index, item) in collected.enumerated() {
+            let list = walker.next(index: index, kind: item.kind, requestedLevel: item.level)
+            let parentID: BlockID?
+            if let parentIndex = list.parentIndex {
+                parentID = collected[parentIndex].id
+            } else if let preserved = metadata[item.id]?.parentID, !listItemIDs.contains(preserved) {
+                parentID = preserved
+            } else {
+                parentID = nil
+            }
+            results.append(ExtractedDescriptor(id: item.id, content: item.content, parentID: parentID))
+        }
         return results
     }
 
@@ -542,8 +601,6 @@ public enum NoteEditorDocumentMapper {
     ) -> RichText {
         guard range.length > 0 else { return RichText() }
         let nsString = attributedString.string as NSString
-        let baseFont = palette.baseFont(for: kind)
-        var cachedBaseTraits: NSFontDescriptor.SymbolicTraits?
 
         var runs: [TextRun] = []
         attributedString.enumerateAttributes(in: range, options: []) { attrs, subRange, _ in
@@ -556,7 +613,7 @@ public enum NoteEditorDocumentMapper {
             }
             guard !cleaned.isEmpty else { return }
 
-            let marks = extractMarks(from: attrs, baseFont: baseFont, cachedBaseTraits: &cachedBaseTraits)
+            let marks = EditorStylePalette.marks(from: attrs)
             if var last = runs.last, last.marks == marks {
                 last.text += cleaned
                 runs[runs.count - 1] = last
@@ -565,75 +622,6 @@ public enum NoteEditorDocumentMapper {
             }
         }
         return RichText(runs: runs)
-    }
-
-    private static func extractMarks(
-        from attrs: [NSAttributedString.Key: Any],
-        baseFont: NSFont,
-        cachedBaseTraits: inout NSFontDescriptor.SymbolicTraits?
-    ) -> Set<Mark> {
-        var marks: Set<Mark> = []
-
-        let isInlineCode = (attrs[.noteInlineCode] as? Bool) == true
-        if isInlineCode {
-            marks.insert(.code)
-        } else if let font = attrs[.font] as? NSFont, font !== baseFont {
-            let baseTraits: NSFontDescriptor.SymbolicTraits
-            if let existing = cachedBaseTraits {
-                baseTraits = existing
-            } else {
-                let computed = baseFont.fontDescriptor.symbolicTraits
-                cachedBaseTraits = computed
-                baseTraits = computed
-            }
-            let traits = font.fontDescriptor.symbolicTraits
-            if traits.contains(.bold) && !baseTraits.contains(.bold) {
-                marks.insert(.bold)
-            }
-            if traits.contains(.italic) && !baseTraits.contains(.italic) {
-                marks.insert(.italic)
-            }
-        }
-
-        if let targetRaw = attrs[.noteLinkTarget] as? String,
-            let decoded = EditorNoteLinkCodec.decodeTarget(targetRaw)
-        {
-            marks.insert(.noteLink(decoded.noteID, blockID: decoded.blockID))
-        } else if let linkValue = attrs[.link] {
-            if let url = linkValue as? URL {
-                if let noteID = EditorNoteLinkCodec.noteID(from: url) {
-                    marks.insert(.noteLink(noteID, blockID: nil))
-                } else {
-                    marks.insert(.link(url))
-                }
-            } else if let urlString = linkValue as? String, let url = URL(string: urlString) {
-                marks.insert(.link(url))
-            }
-        }
-
-        if let underline = attrs[.underlineStyle] as? Int,
-            underline != 0,
-            !marks.contains(where: {
-                if case .noteLink = $0 { return true }
-                return false
-            })
-        {
-            marks.insert(.underline)
-        }
-
-        if (attrs[.noteInlineStrikethrough] as? Bool) == true {
-            marks.insert(.strikethrough)
-        }
-
-        if let highlight = attrs[.noteHighlightColor] as? String {
-            marks.insert(.highlight(color: highlight))
-        }
-
-        if let tag = attrs[.noteTag] as? String {
-            marks.insert(.tag(tag))
-        }
-
-        return marks
     }
 
     /// 用最长递增子序列（LIS）保留尽可能多的既有 `sortKey`，仅对新增或乱序块生成区间 `SortKey`。

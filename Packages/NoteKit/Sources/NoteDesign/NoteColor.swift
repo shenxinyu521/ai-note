@@ -89,6 +89,8 @@ public enum NoteColor: String, CaseIterable, Sendable {
     case highlightBlue
     /// 高亮标记的底色：数据里的颜色名是 pink 或 red。
     case highlightPink
+    /// 引用左边的竖条：强调色 55%（docs/04 第 5.1 节）。半透明，叠在内容区背景上。
+    case quoteBar
 
     // MARK: 状态
 
@@ -252,6 +254,7 @@ extension NoteColor {
         case .highlightGreen: return dark ? Swatch(0x5E9E6E, alpha: 0.40) : Swatch(0x8FD19E, alpha: 0.45)
         case .highlightBlue: return dark ? Swatch(0x5B86B5, alpha: 0.40) : Swatch(0x9CC3EB, alpha: 0.45)
         case .highlightPink: return dark ? Swatch(0xB86A82, alpha: 0.40) : Swatch(0xF2A7BC, alpha: 0.45)
+        case .quoteBar: return Self.accent.swatch(in: variant).opacity(0.55)
 
         case .warning: return Self.pick(variant, 0x8A5A00, 0xE0B050)
         case .warningBackground: return Self.warning.swatch(in: variant).opacity(dark ? 0.12 : 0.09)
