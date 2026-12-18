@@ -182,8 +182,8 @@ private struct AppShellCommands: Commands {
                     Task { await model.createStressTestNote(paragraphCount: 5000) }
                 }
                 .disabled(model == nil)
-                Button("生成 3000 篇示例笔记") {
-                    guard let model else { return }
+                Button("生成 3000 篇示例笔记…") {
+                    guard let model, AppShellModel.confirmSampleNotes(count: 3000) else { return }
                     Task { await model.createSampleNotes(count: 3000) }
                 }
                 .disabled(model == nil)
@@ -231,7 +231,9 @@ private struct AppShellCommands: Commands {
             .disabled(selected.isEmpty || !listFocused)
 
             Button("永久删除…") {
-                model?.requestPermanentDelete(selected.map(\.id))
+                // 按下去那一刻再读选中：菜单是之前排好的，选中可能已经变了
+                guard let model else { return }
+                model.requestPermanentDelete(model.selectedNotes.map(\.id))
             }
             .keyboardShortcut(.delete, modifiers: [.command, .option])
             .disabled(selected.isEmpty)

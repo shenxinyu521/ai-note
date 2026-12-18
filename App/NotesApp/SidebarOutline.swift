@@ -99,11 +99,15 @@ struct SidebarOutline: NSViewRepresentable {
                 let previousStructure = roots.map(\.structureSignature)
                 rebuild(from: parent.snapshot)
                 if roots.map(\.structureSignature) == previousStructure, lastSnapshot != nil {
-                    // 只有名字、篇数变了：直接改看得见的行，不重载，免得打断键盘操作
+                    // 只有名字、篇数变了：直接改已经建好的行，不重载，免得打断键盘操作
                     refreshVisibleCells()
                 } else {
+                    // 重载和恢复展开时 AppKit 会按行号调整选中，那时选中的可能是别的行，不能写回模型；
+                    // 下面的 applySelection 按目标重新选
+                    isApplyingSelection = true
                     outline.reloadData()
                     restoreExpansion()
+                    isApplyingSelection = false
                 }
                 lastSnapshot = parent.snapshot
             }
@@ -188,14 +192,14 @@ struct SidebarOutline: NSViewRepresentable {
             walk(roots)
         }
 
+        /// 重新配置全部已经建好的行（包括可见区外预先建好的，它们滚进来时不再调 `viewFor`）
         private func refreshVisibleCells() {
             guard let outline else { return }
-            let visible = outline.rows(in: outline.visibleRect)
-            for row in visible.lowerBound..<visible.upperBound {
+            outline.enumerateAvailableRowViews { rowView, row in
                 guard let item = outline.item(atRow: row) as? SidebarItem,
-                    let cell = outline.view(atColumn: 0, row: row, makeIfNecessary: false) as? SidebarCellView
-                else { continue }
-                configure(cell, for: item, row: row)
+                    let cell = rowView.view(atColumn: 0) as? SidebarCellView
+                else { return }
+                self.configure(cell, for: item, row: row)
             }
         }
 

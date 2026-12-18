@@ -169,10 +169,10 @@ struct NoteListTable: NSViewRepresentable {
             refreshVisibleCells()
         }
 
+        /// 重新配置全部已经建好的行。不能只配看得见的：AppKit 在可见区外也预先建好几行，
+        /// 它们滚进来时不再调 `viewFor`，会留着旧内容（旧的摘要行数、旧的缩略图）
         func refreshVisibleCells() {
-            guard let table else { return }
-            let visible = table.rows(in: table.visibleRect)
-            for row in visible.lowerBound..<visible.upperBound { reconfigure(row: row) }
+            table?.enumerateAvailableRowViews { _, row in self.reconfigure(row: row) }
         }
 
         private func reconfigure(row: Int) {
@@ -196,14 +196,14 @@ struct NoteListTable: NSViewRepresentable {
                 thumbnailImage: image)
         }
 
-        /// 缩略图加载好了：看得见的卡片里用到它的换上
+        /// 缩略图加载好了：已经建好的卡片里用到它的换上（包括可见区外预先建好的，见 `refreshVisibleCells`）
         private func thumbnailDidLoad(_ thumbnail: NoteThumbnail) {
             guard let table, let thumbnails = parent?.thumbnails else { return }
-            let visible = table.rows(in: table.visibleRect)
-            for row in visible.lowerBound..<visible.upperBound {
-                guard let cell = table.view(atColumn: 0, row: row, makeIfNecessary: false) as? NoteCardCellView,
-                    cell.thumbnail == thumbnail
-                else { continue }
+            let isDark = isDark
+            table.enumerateAvailableRowViews { rowView, _ in
+                guard let cell = rowView.view(atColumn: 0) as? NoteCardCellView, cell.thumbnail == thumbnail else {
+                    return
+                }
                 cell.setThumbnailImage(thumbnails.image(for: thumbnail, isDark: isDark))
             }
         }
@@ -248,8 +248,10 @@ struct NoteListTable: NSViewRepresentable {
 
         func tableView(_ tableView: NSTableView, selectionIndexesForProposedSelection proposed: IndexSet) -> IndexSet {
             let notes = proposed.filteredIndexSet { rows[safe: $0]?.noteID != nil }
-            // 点在分组标题上：不改选中（上下键 AppKit 自己会跳过标题）
-            if notes.isEmpty, !proposed.isEmpty { return tableView.selectedRowIndexes }
+            // 点在分组标题上、点在列表下面的空白处：不改选中（上下键 AppKit 自己会跳过标题）。
+            // 清空了的话下一次刷新又会选回第一篇。程序里清空选中不经过这里（`selectRowIndexes`），
+            // 所以不用 `allowsEmptySelection = false`
+            if notes.isEmpty { return tableView.selectedRowIndexes }
             return notes
         }
 
@@ -455,10 +457,11 @@ final class NoteTableView: NSTableView {
     override func keyDown(with event: NSEvent) {
         let modifiers = event.modifierFlags.intersection([.command, .option, .control, .shift])
         switch Int(event.keyCode) {
+        // 按住不放时不重复：列表有限频，按住 ⌫ 会连着移走好几篇，列表却要晚一会儿才变，看不出来多删了
         case 36 where modifiers.isEmpty, 76 where modifiers.isEmpty:  // ↩、小键盘 ↩
-            onReturnKey?()
+            if !event.isARepeat { onReturnKey?() }
         case 51 where modifiers.isEmpty:  // ⌫
-            onDeleteKey?()
+            if !event.isARepeat { onDeleteKey?() }
         default:
             super.keyDown(with: event)
         }

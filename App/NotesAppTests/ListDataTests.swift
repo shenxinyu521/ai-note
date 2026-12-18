@@ -198,6 +198,103 @@ struct ListDataTests {
         #expect(model.selectedNoteID == model.notes.first?.id)
     }
 
+    /// 开着限频的模型，列表、全部笔记、废纸篓都订阅上，等第一次刷新完
+    private func throttledModel(expecting count: Int) async -> (AppShellModel, [Task<Void, Never>]) {
+        let model = makeModel()
+        model.listRefreshThrottleCount = 2
+        model.listRefreshInterval = .seconds(60)
+        let tasks = [
+            Task { await model.observeCurrentList() }, Task { await model.observeAllActive() },
+            Task { await model.observeTrash() },
+        ]
+        await waitUntil("第一次刷新") { model.notes.count == count && model.allActiveNotes.count == count }
+        return (model, tasks)
+    }
+
+    @Test("限制刷新频率时，标题存好以后标题框和卡片还是新标题，不退回列表里的旧标题，也不会被写回去")
+    func savedTitleSurvivesThrottledList() async throws {
+        let notebook = Notebook(name: "工作", sortKey: "M")
+        try await repository.save(notebook)
+        let note = Note(notebookID: notebook.id, title: "旧标题")
+        try await repository.create(note, blocks: [])
+        try await repository.create(Note(notebookID: notebook.id, title: "乙"), blocks: [])
+        let (model, tasks) = await throttledModel(expecting: 2)
+        defer { tasks.forEach { $0.cancel() } }
+        model.selectedNoteID = note.id
+
+        // 按 ↩ 确认标题：存上了、草稿清掉了，列表还在等（60 秒）没刷新
+        await model.commitTitle(of: note.id, to: "新标题")
+        #expect(model.pendingTitleDrafts[note.id] == nil)
+        #expect(model.notes.first { $0.id == note.id }?.title == "旧标题")
+        #expect(model.displayTitle(for: try #require(model.selectedNote)) == "新标题")
+        #expect(cards(model.listRows(now: .now))[note.id]?.title == "新标题")
+
+        // 全部笔记推来新标题以后，列表还没跟上，卡片也不退回去
+        await waitUntil("全部笔记跟上") { model.allActiveNotes.contains { $0.title == "新标题" } }
+        #expect(model.displayTitle(for: try #require(model.selectedNote)) == "新标题")
+        #expect(cards(model.listRows(now: .now))[note.id]?.title == "新标题")
+
+        // 标题框里是新标题，再按一次 ↩ 不会把旧标题写回去
+        await model.commitTitle(of: note.id, to: model.displayTitle(for: try #require(model.selectedNote)))
+        #expect(try await repository.note(note.id)?.title == "新标题")
+    }
+
+    @Test("限制刷新频率时，在列表末尾连着移到废纸篓：选中跳过刚移走、列表里还留着的那篇")
+    func consecutiveTrashAtListEnd() async throws {
+        let notebook = Notebook(name: "工作", sortKey: "M")
+        try await repository.save(notebook)
+        for title in ["甲", "乙", "丙"] {
+            try await repository.create(Note(notebookID: notebook.id, title: title), blocks: [])
+        }
+        let (model, tasks) = await throttledModel(expecting: 3)
+        defer { tasks.forEach { $0.cancel() } }
+        let order = model.notes.map(\.id)
+        model.selectNotes([order[2]], primary: order[2])
+
+        await model.moveSelectionToTrash()
+        #expect(model.selectedNoteID == order[1])
+        #expect(model.notes.count == 3, "列表还在等，刚移走的那篇还在里面")
+
+        await model.moveSelectionToTrash()
+        #expect(model.selectedNoteID == order[0], "不选回第一次移走的那篇")
+        #expect(model.selectedNote?.isTrashed == false)
+    }
+
+    @Test("侧栏选中的标签没有笔记了：退到还在的上级标签，都没有就退到全部笔记")
+    func missingTagFallsBack() async throws {
+        let notebook = Notebook(name: "工作", sortKey: "M")
+        try await repository.save(notebook)
+        let weekly = Note(notebookID: notebook.id, title: "周报", tags: ["工作/周报"])
+        let project = Note(notebookID: notebook.id, title: "项目", tags: ["工作/项目a"])
+        try await repository.create(weekly, blocks: [])
+        try await repository.create(project, blocks: [])
+        let model = makeModel()
+        let counts = Task { await model.observeCounts() }
+        defer { counts.cancel() }
+        await waitUntil("篇数") { model.counts.tags["工作/周报"] == 1 }
+        model.selection = .tag("工作/周报")
+
+        try await repository.moveToTrash(weekly.id)
+        await waitUntil("退到上级标签") { model.selection == .tag("工作") }
+        try await repository.moveToTrash(project.id)
+        await waitUntil("退到全部笔记") { model.selection == .all }
+    }
+
+    @Test("永久删除排到的时候笔记已经不在废纸篓里（比如刚被恢复）：不删")
+    func permanentDeleteRechecksTrash() async throws {
+        let notebook = Notebook(name: "工作", sortKey: "M")
+        try await repository.save(notebook)
+        let note = Note(notebookID: notebook.id, title: "甲")
+        try await repository.create(note, blocks: [])
+        let model = makeModel()
+        await model.deletePermanently([note.id])
+        #expect(try await repository.note(note.id) != nil)
+
+        try await repository.moveToTrash(note.id)
+        await model.deletePermanently([note.id])
+        #expect(try await repository.note(note.id) == nil)
+    }
+
     @Test("笔记少的时候不限制，改了马上刷新")
     func smallListsRefreshImmediately() async throws {
         let notebook = Notebook(name: "工作", sortKey: "M")

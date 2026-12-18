@@ -6,7 +6,23 @@
 
     /// 调试菜单：生成一批示例笔记，用来实机看列表分组、几千篇时的滚动、侧栏的层级、卡片的摘要和缩略图。
     /// 只在 Debug 编译里有。每 7 篇有一篇带图片（每 41 篇有一篇只有图片），每 17 篇有一篇手写，每 97 篇有一篇加密。
+    /// 示例笔记都带 `sampleTag` 标签，以后可以按标签找出来删掉。
     extension AppShellModel {
+        static let sampleTag = "示例"
+
+        /// 生成之前先确认：Debug 版和正式版是同一个 bundle id，`make run` 打开的就是平时用的笔记库
+        static func confirmSampleNotes(count: Int) -> Bool {
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "往现在的笔记库里加 \(count) 篇示例笔记？"
+            alert.informativeText =
+                "调试版和正式版用的是同一个笔记库。会新建“工作”“项目 A”“周会”“个人”“读书” 5 个笔记本，"
+                + "示例笔记都带“\(sampleTag)”标签，以后可以在侧栏按这个标签找出来删掉。"
+            alert.addButton(withTitle: "生成")
+            alert.addButton(withTitle: "取消").keyEquivalent = "\u{1b}"
+            return alert.runModal() == .alertFirstButtonReturn
+        }
+
         func createSampleNotes(count: Int) async {
             let repository = dependencies.repository
             do {
@@ -39,6 +55,7 @@
                 let now = Date.now
                 let ink = dependencies.ink
                 let bookIDs = books.map(\.id)
+                let sampleTag = Self.sampleTag
                 // 在后台写：放在主线程上的话，每写一篇都要等列表刷新完，几千篇的库里会非常慢
                 try await Task.detached(priority: .userInitiated) {
                     for index in 0..<count {
@@ -51,7 +68,7 @@
                             notebookID: bookIDs[index % bookIDs.count],
                             kind: kind,
                             title: "\(titles[index % titles.count]) \(index + 1)",
-                            tags: index % 3 == 0 ? [tags[(index / 3) % tags.count]] : [],
+                            tags: index % 3 == 0 ? [sampleTag, tags[(index / 3) % tags.count]] : [sampleTag],
                             isPinned: index == 1 || index == 9,
                             isLocked: index % 97 == 11,
                             createdAt: date,

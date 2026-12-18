@@ -262,14 +262,35 @@ struct SaveFailureTests {
     func messages() {
         let title = SaveFailure(label: SaveFailure.titleLabel, reason: "磁盘空间不足。", existing: nil)
         #expect(title.canRetry)
-        #expect(title.message.contains("磁盘空间不足"))
-        #expect(!title.message.contains("。。"))
+        #expect(title.message(currentNoteID: nil).contains("磁盘空间不足"))
+        #expect(!title.message(currentNoteID: nil).contains("。。"))
         let body = SaveFailure(label: SaveFailure.bodyLabel, reason: "磁盘空间不足", existing: title)
         #expect(body.bodyFailed && body.titleFailed)
         #expect(!body.canRetry)
-        #expect(body.message.contains("先复制一份"))
+        #expect(body.message(currentNoteID: nil).contains("先复制一份"))
         #expect(SaveFailure.isBackgroundSave(SaveFailure.bodyLabel))
         #expect(!SaveFailure.isBackgroundSave("移到废纸篓"))
+    }
+
+    @Test("没存上的不是编辑区现在这篇时，说清楚是哪篇，不说“窗口里还看得到”")
+    func messageNamesOtherNote() {
+        let meeting = SaveFailure.FailedNote(id: NoteID(), title: "周会纪要")
+        let body = SaveFailure(label: SaveFailure.bodyLabel, reason: "磁盘空间不足", note: meeting, existing: nil)
+        #expect(body.message(currentNoteID: meeting.id).contains("窗口里还看得到"))
+        let onOther = body.message(currentNoteID: NoteID())
+        #expect(!onOther.contains("还看得到"))
+        #expect(onOther.contains("“周会纪要”"))
+
+        let plan = SaveFailure.FailedNote(id: NoteID(), title: "下周计划")
+        let untitled = SaveFailure.FailedNote(id: NoteID(), title: "")
+        let three = [plan, untitled].reduce(body) {
+            SaveFailure(label: SaveFailure.bodyLabel, reason: "磁盘空间不足", note: $1, existing: $0)
+        }
+        #expect(three.message(currentNoteID: nil).hasPrefix("“周会纪要”“下周计划”等 3 篇笔记"))
+
+        let titleOnly = SaveFailure(label: SaveFailure.titleLabel, reason: "磁盘空间不足", note: plan, existing: nil)
+        #expect(titleOnly.message(currentNoteID: plan.id).hasPrefix("标题的修改还没存上"))
+        #expect(titleOnly.message(currentNoteID: nil).hasPrefix("笔记“下周计划”的标题还没存上"))
     }
 }
 
@@ -388,6 +409,29 @@ struct NoteListSelectionSyncTests {
         #expect(result == IndexSet(integer: 2))
         let extended = coordinator.tableView(table, selectionIndexesForProposedSelection: IndexSet([0, 1, 2]))
         #expect(extended == IndexSet([1, 2]))
+        // 点在列表下面的空白处：清空了的话下一次刷新又选回第一篇
+        let blank = coordinator.tableView(table, selectionIndexesForProposedSelection: IndexSet())
+        #expect(blank == IndexSet(integer: 2))
+    }
+
+    @Test("按住 ⌫、↩ 不放时只算一次（列表有限频，连着移走好几篇用户看不出来）")
+    func heldKeysDoNotRepeat() throws {
+        let table = NoteTableView()
+        var deletes = 0
+        var returns = 0
+        table.onDeleteKey = { deletes += 1 }
+        table.onReturnKey = { returns += 1 }
+        func key(_ code: UInt16, _ characters: String, isRepeat: Bool) throws -> NSEvent {
+            try #require(
+                NSEvent.keyEvent(
+                    with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil,
+                    characters: characters, charactersIgnoringModifiers: characters, isARepeat: isRepeat,
+                    keyCode: code))
+        }
+        for isRepeat in [false, true, true] { table.keyDown(with: try key(51, "\u{7f}", isRepeat: isRepeat)) }
+        for isRepeat in [false, true] { table.keyDown(with: try key(36, "\r", isRepeat: isRepeat)) }
+        #expect(deletes == 1)
+        #expect(returns == 1)
     }
 }
 

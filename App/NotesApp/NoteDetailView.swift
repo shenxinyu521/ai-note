@@ -58,7 +58,9 @@ struct NoteDetailView: View {
     var body: some View {
         VStack(spacing: 0) {
             if let failure = model.saveFailure {
-                SaveFailureBanner(failure: failure, onRetry: { model.retryFailedSaves() }) {
+                SaveFailureBanner(
+                    failure: failure, currentNoteID: model.selectedNoteID, onRetry: { model.retryFailedSaves() }
+                ) {
                     model.saveFailure = nil
                 }
             }
@@ -116,7 +118,8 @@ struct NoteDetailView: View {
             } label: {
                 Label("更多", systemImage: "ellipsis")
             }
-            .disabled(model.selectedNote == nil)
+            // 列表里没有选中的笔记时菜单项都没有对象（会显示成“取消置顶”，点了也没反应），和菜单栏一样变灰
+            .disabled(!model.hasSelectedNotes)
             .help("更多")
         }
     }
@@ -246,7 +249,8 @@ struct NoteActionMenuItems: View {
         let selected = model.selectedNotes
         if selected.contains(where: \.isTrashed) {
             Button("恢复") { Task { await model.restoreSelection() } }
-            Button("永久删除…") { model.requestPermanentDelete(selected.map(\.id)) }
+            // 按下去那一刻再读选中：菜单是打开时排好的，选中可能已经变了
+            Button("永久删除…") { model.requestPermanentDelete(model.selectedNotes.map(\.id)) }
         } else {
             Button(model.shouldPin(selected.map(\.id)) ? "置顶" : "取消置顶") {
                 Task { await model.togglePinForSelection() }
@@ -597,6 +601,7 @@ private struct NoteHeader: View {
 /// 后台保存失败的横幅：`dangerBackground` 底，不打断打字（docs/04 第 5.11 节）
 private struct SaveFailureBanner: View {
     let failure: SaveFailure
+    let currentNoteID: NoteID?
     let onRetry: () -> Void
     let onDismiss: () -> Void
 
@@ -606,7 +611,7 @@ private struct SaveFailureBanner: View {
                 .font(NoteFont.caption.font)
                 .foregroundStyle(NoteColor.danger)
                 .accessibilityHidden(true)
-            Text(failure.message)
+            Text(failure.message(currentNoteID: currentNoteID))
                 .font(NoteFont.callout.font)
                 .foregroundStyle(NoteColor.danger)
                 .lineLimit(2)
