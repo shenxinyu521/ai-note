@@ -58,7 +58,9 @@ let package = Package(
         ),
         .testTarget(
             name: "NoteSearchTests",
-            dependencies: ["NoteSearch", "NoteCore", "NoteStore", .product(name: "GRDB", package: "GRDB.swift")]
+            dependencies: [
+                "NoteSearch", "NoteCore", "NoteCoreTesting", "NoteStore", .product(name: "GRDB", package: "GRDB.swift"),
+            ]
         ),
         .testTarget(name: "NoteDesignTests", dependencies: ["NoteDesign"]),
         .testTarget(name: "NoteEditorTests", dependencies: ["NoteEditor", "NoteCore", "NoteDesign"]),

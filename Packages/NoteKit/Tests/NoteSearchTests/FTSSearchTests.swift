@@ -15,7 +15,7 @@ struct FTSSearchTests {
         try await f.add("干扰", ["用铅笔写下记录。", "钢笔　记号"])
 
         #expect(try await f.ids("笔记") == [plain.note.id, compound.note.id, reading.note.id])
-        let hit = try #require(try await f.search.search(SearchQuery("笔记")).first { $0.noteID == plain.note.id })
+        let hit = try #require(try await f.search.search(SearchQuery("笔记")).hits.first { $0.noteID == plain.note.id })
         #expect(hit.highlights.map { String(hit.snippet[$0]) } == ["笔记"])
     }
 
@@ -27,7 +27,7 @@ struct FTSSearchTests {
         try await f.add("四", ["没有那个字"])
 
         #expect(try await f.ids("笔") == [first.note.id, middle.note.id, last.note.id])
-        for hit in try await f.search.search(SearchQuery("笔")) {
+        for hit in try await f.search.search(SearchQuery("笔")).hits {
             #expect(hit.highlights.map { String(hit.snippet[$0]) } == ["笔"], "\(hit.snippet)")
         }
     }
@@ -78,7 +78,7 @@ struct FTSSearchTests {
         #expect(try await f.ids("AND") == [note.note.id])
         #expect(try await f.ids("\"引号\"") == [note.note.id])
         #expect(try await f.ids("，。！").isEmpty)
-        #expect(try await f.search.search(SearchQuery("引号", limit: 0)).isEmpty)
+        #expect(try await f.search.search(SearchQuery("引号", limit: 0)).hits.isEmpty)
     }
 
     @Test func bodyHitGivesExcerptFromFirstHitAndItsBlock() async throws {
@@ -112,7 +112,7 @@ struct FTSSearchTests {
         let f = try await SearchFixture()
         let inBody = try await f.add("杂记", ["顺便记一下周报模板放在哪"])
         let inTitle = try await f.add("周报模板", ["每周五交"])
-        let results = try await f.search.search(SearchQuery("周报"))
+        let results = try await f.search.search(SearchQuery("周报")).hits
         #expect(results.map(\.noteID) == [inTitle.note.id, inBody.note.id])
         #expect(results[0].score > results[1].score)
     }
@@ -184,15 +184,15 @@ struct SearchIndexLifecycleTests {
         let added = try await f.add("旧方案", ["废弃的设计"])
         try await f.repository.moveToTrash(added.note.id)
         #expect(try await f.ids("设计").isEmpty)
-        #expect(try await f.ids("设计", scope: .trash) == [added.note.id])
+        #expect(try await f.ids("设计", filter: SearchFilter(inTrash: true)) == [added.note.id])
 
         try await f.repository.restore(added.note.id)
         #expect(try await f.ids("设计") == [added.note.id])
-        #expect(try await f.ids("设计", scope: .trash).isEmpty)
+        #expect(try await f.ids("设计", filter: SearchFilter(inTrash: true)).isEmpty)
 
         try await f.repository.moveToTrash(added.note.id)
         try await f.repository.deletePermanently(added.note.id)
-        #expect(try await f.ids("设计", scope: .trash).isEmpty)
+        #expect(try await f.ids("设计", filter: SearchFilter(inTrash: true)).isEmpty)
         try await f.search.waitUntilIndexed()
         #expect(try await f.repository.indexedDocumentCount() == 0, "永久删除以后索引行也删掉")
     }
@@ -226,37 +226,5 @@ struct SearchIndexLifecycleTests {
         }
         #expect(try await repository.pendingIndexCount() == 0)
         withExtendedLifetime(search) {}
-    }
-}
-
-@Suite("全文搜索：范围和类型")
-struct SearchScopeTests {
-    /// 每种范围的结果都和 `notes(in:)` 一致：两边的过滤条件是分开写的，靠这个测试对齐
-    @Test func scopesMatchRepositoryQueries() async throws {
-        let f = try await SearchFixture()
-        let work = Notebook(name: "工作", sortKey: "W")
-        let project = Notebook(parentID: work.id, name: "项目 A", sortKey: "V")
-        try await f.repository.save(work)
-        try await f.repository.save(project)
-        try await f.add("关键词 一", notebookID: work.id, tags: ["工作"])
-        try await f.add("关键词 二", notebookID: project.id, tags: ["工作/项目A"], isPinned: true)
-        try await f.add("关键词 三", kind: .handwriting, tags: ["工作项目"])
-        try await f.add("关键词 四", isPinned: true)
-        let trashed = try await f.add("关键词 五", notebookID: project.id, tags: ["工作"])
-        try await f.repository.moveToTrash(trashed.note.id)
-        try await f.add("关键词 六", isLocked: true)
-        try await f.add("无关 七", notebookID: work.id, tags: ["工作"])
-
-        let scopes: [NoteQuery.Scope] = [
-            .all, .trash, .pinned, .notebook(work.id, includeDescendants: false),
-            .notebook(work.id, includeDescendants: true), .tag("工作"), .tag("工作/项目A"), .tag("  "),
-        ]
-        for scope in scopes {
-            for kinds in [nil, Set([NoteKind.handwriting]), Set<NoteKind>()] {
-                let expected = try await f.repository.notes(in: NoteQuery(scope: scope, kinds: kinds))
-                    .filter { $0.title.hasPrefix("关键词") && !$0.isLocked }.map(\.id)
-                #expect(try await f.ids("关键词", scope: scope, kinds: kinds) == Set(expected), "\(scope) \(kinds ?? [])")
-            }
-        }
     }
 }

@@ -54,7 +54,7 @@ public actor InMemoryInkStore: InkStore {
 }
 
 /// 内存版搜索：逐篇做不区分大小写的子串匹配，只适合开发和测试。
-/// 真正的实现（FTS5 + 中文分词）在 NoteSearch 模块。
+/// 真正的实现（FTS5 + 中文分词）在 NoteSearch 模块。排序只看命中次数（标题算两次），够测试和预览用。
 public struct InMemorySearchService: SearchService {
     private let repository: any NoteRepository
 
@@ -62,41 +62,79 @@ public struct InMemorySearchService: SearchService {
         self.repository = repository
     }
 
-    public func search(_ query: SearchQuery) async throws -> [SearchHit] {
-        let needle = query.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !needle.isEmpty else { return [] }
-        let notes = try await repository.notes(in: NoteQuery(scope: query.scope, kinds: query.kinds))
+    public func search(_ query: SearchQuery) async throws -> SearchResults {
+        // 和全文索引一样，只认有字母、数字、汉字的词，纯标点的词不算
+        let terms = query.text.split(whereSeparator: \.isWhitespace)
+            .map { String($0).trimmingCharacters(in: CharacterSet(charactersIn: "*")) }
+            .filter { $0.contains { $0.isLetter || $0.isNumber } }
+        guard query.limit > 0, !terms.isEmpty else { return .empty }
+        let filter = query.filter
+        let matches = filter.matcher(notebooks: try await repository.notebooks())
+        let notes = try await repository.notes(
+            in: NoteQuery(scope: filter.inTrash ? .trash : .all, kinds: filter.kinds))
 
-        var hits: [SearchHit] = []
-        for note in notes where !note.isLocked {
-            if let hit = Self.match(needle, in: note.title, note: note.id, block: nil, source: .title, score: 2) {
-                hits.append(hit)
-            }
+        var hits: [(hit: SearchHit, updatedAt: Date)] = []
+        for note in notes where !note.isLocked && matches(note) {
+            // 正文一块一行，和全文索引一样
+            var lines: [String] = []
+            var lineBlocks: [BlockID] = []
             for block in try await repository.blocks(of: note.id) {
-                if let hit = Self.match(
-                    needle, in: block.content.plainText, note: note.id, block: block.id, source: .body, score: 1)
-                {
-                    hits.append(hit)
-                }
+                let text = block.content.plainText.replacing(/\R/, with: " ")
+                guard !text.isEmpty else { continue }
+                lines.append(text)
+                lineBlocks.append(block.id)
             }
+            let body = lines.joined(separator: "\n")
+            let titleHits = Self.ranges(of: terms, in: note.title)
+            let bodyHits = Self.ranges(of: terms, in: body)
+            let allFound = terms.allSatisfy { term in
+                !Self.ranges(of: [term], in: note.title).isEmpty || !Self.ranges(of: [term], in: body).isEmpty
+            }
+            guard allFound else { continue }
+            let score = Double(2 * titleHits.count + bodyHits.count)
+            let hit: SearchHit
+            if bodyHits.isEmpty {
+                hit = SearchHit(
+                    noteID: note.id, blockID: nil, source: .title, snippet: note.title, highlights: titleHits,
+                    title: note.title, titleHighlights: titleHits, score: score)
+            } else {
+                let excerpt = SearchSnippet.excerpt(of: body, hits: bodyHits)
+                hit = SearchHit(
+                    noteID: note.id, blockID: excerpt.line.map { lineBlocks[$0] }, source: .body,
+                    snippet: excerpt.text, highlights: excerpt.highlights, title: note.title,
+                    titleHighlights: titleHits, score: score)
+            }
+            hits.append((hit, note.updatedAt))
         }
-        return Array(hits.sorted { $0.score > $1.score }.prefix(query.limit))
+        let ranked = hits.sorted { a, b in
+            if a.hit.score != b.hit.score { return a.hit.score > b.hit.score }
+            if a.updatedAt != b.updatedAt { return a.updatedAt > b.updatedAt }
+            return a.hit.noteID.uuidString < b.hit.noteID.uuidString
+        }
+        return SearchResults(hits: ranked.prefix(query.limit).map(\.hit), totalCount: ranked.count)
     }
 
-    private static func match(
-        _ needle: String, in text: String, note: NoteID, block: BlockID?, source: SearchHit.Source, score: Double
-    ) -> SearchHit? {
-        guard let range = text.range(of: needle, options: [.caseInsensitive, .diacriticInsensitive]) else {
-            return nil
+    /// 每个词在文字里出现的所有位置，按先后排好、重叠的合并
+    private static func ranges(of terms: [String], in text: String) -> [Range<String.Index>] {
+        var found: [Range<String.Index>] = []
+        for term in terms {
+            var searchStart = text.startIndex
+            while let range = text.range(
+                of: term, options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive],
+                range: searchStart..<text.endIndex)
+            {
+                found.append(range)
+                searchStart = range.upperBound
+            }
         }
-        // 命中处前后各取 30 个字符作为摘要
-        let start = text.index(range.lowerBound, offsetBy: -30, limitedBy: text.startIndex) ?? text.startIndex
-        let end = text.index(range.upperBound, offsetBy: 30, limitedBy: text.endIndex) ?? text.endIndex
-        let snippet = String(text[start..<end])
-        let offset = text.distance(from: start, to: range.lowerBound)
-        let lower = snippet.index(snippet.startIndex, offsetBy: offset)
-        let upper = snippet.index(lower, offsetBy: text.distance(from: range.lowerBound, to: range.upperBound))
-        return SearchHit(
-            noteID: note, blockID: block, source: source, snippet: snippet, highlights: [lower..<upper], score: score)
+        var merged: [Range<String.Index>] = []
+        for range in found.sorted(by: { $0.lowerBound < $1.lowerBound }) {
+            if let last = merged.last, range.lowerBound <= last.upperBound {
+                merged[merged.count - 1] = last.lowerBound..<max(last.upperBound, range.upperBound)
+            } else {
+                merged.append(range)
+            }
+        }
+        return merged
     }
 }

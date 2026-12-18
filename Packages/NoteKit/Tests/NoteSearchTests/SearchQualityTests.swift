@@ -17,7 +17,7 @@ struct SearchQualityTests {
 
         for query in SearchBenchmarkCorpus.evaluationQueries() {
             let expected = Set(documents.filter(query.isRelevant).map(\.noteID))
-            let hits = try await f.search.search(SearchQuery(query.text, limit: 1_000))
+            let hits = try await f.search.search(SearchQuery(query.text, limit: 1_000)).hits
             #expect(Set(hits.map(\.noteID)) == expected, "\(query.category.rawValue)：\(query.text)")
             for hit in hits {
                 let highlighted = hit.highlights.map { String(hit.snippet[$0]) }
@@ -124,8 +124,8 @@ struct SearchIndexRecoveryTests {
             }
             let library = try NoteLibrary.open(at: directory, extensions: [FTSSearchService.storeExtension])
             let search = FTSSearchService(library: library)
-            #expect(try await search.search(SearchQuery("向量检索")).map(\.noteID) == [id])
-            #expect(try await search.search(SearchQuery("旧笔记")).map(\.noteID) == [id])
+            #expect(try await search.search(SearchQuery("向量检索")).hits.map(\.noteID) == [id])
+            #expect(try await search.search(SearchQuery("旧笔记")).hits.map(\.noteID) == [id])
         }
     }
 
@@ -158,7 +158,7 @@ struct SearchIndexRecoveryTests {
                 (try? await library.repository.indexedNoteIDs(matching: "\"离线优先\"")) == [id]
             }
             #expect(rebuilt != nil, "后台检查发现索引缺失后重建")
-            #expect(try await search.search(SearchQuery("离线优先")).map(\.noteID) == [id])
+            #expect(try await search.search(SearchQuery("离线优先")).hits.map(\.noteID) == [id])
         }
     }
 
@@ -179,7 +179,7 @@ struct SearchIndexRecoveryTests {
                     try Int64.fetchAll(db, sql: "SELECT rowid FROM search_fts WHERE search_fts MATCH '块引'")
                 }
             }
-            #expect(try await Set(search.search(SearchQuery("块引用", limit: 100)).map(\.noteID)) == Set(ids))
+            #expect(try await Set(search.search(SearchQuery("块引用", limit: 100)).hits.map(\.noteID)) == Set(ids))
         }
     }
 }

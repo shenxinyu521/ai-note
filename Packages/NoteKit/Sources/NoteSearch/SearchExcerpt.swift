@@ -37,43 +37,6 @@ struct MarkedText {
         self.text = text
         self.hits = offsets.map { text.utf8Range($0) }
     }
-
-    /// 摘要：从第一个命中的地方截取（前面留几个字），换行变空格，前后截断的地方加“…”（docs/04 第 5.2 节）。
-    /// 没有命中时从头截取。返回摘要、摘要里的命中位置、第一个命中在第几行（正文一块一行）。
-    func excerpt(leadingCharacters: Int = 10, length: Int = 120) -> (
-        text: String, highlights: [Range<String.Index>], line: Int?
-    ) {
-        var start = text.startIndex
-        var line: Int?
-        if let first = hits.first {
-            let lineCount = text.utf8[..<first.lowerBound].count { $0 == UInt8(ascii: "\n") }
-            line = lineCount
-            let lineStart =
-                text[..<first.lowerBound].lastIndex(of: "\n").map { text.index(after: $0) } ?? text.startIndex
-            start = first.lowerBound
-            var taken = 0
-            while taken < leadingCharacters, start > lineStart {
-                start = text.index(before: start)
-                taken += 1
-            }
-        }
-        let end = text.index(start, offsetBy: length, limitedBy: text.endIndex) ?? text.endIndex
-
-        let prefix = start > text.startIndex ? "…" : ""
-        let suffix = end < text.endIndex ? "…" : ""
-        // 换行和空格都是一个字节，替换以后命中的偏移不变
-        let excerpt = prefix + String(text[start..<end]).replacing("\n", with: " ") + suffix
-        let shift = prefix.utf8.count - text.utf8.distance(from: text.startIndex, to: start)
-        let highlights = hits.compactMap { hit -> Range<String.Index>? in
-            let lower = max(hit.lowerBound, start)
-            let upper = min(hit.upperBound, end)
-            guard lower < upper else { return nil }
-            let from = text.utf8.distance(from: text.startIndex, to: lower) + shift
-            let to = text.utf8.distance(from: text.startIndex, to: upper) + shift
-            return excerpt.utf8Range(from..<to)
-        }
-        return (excerpt, highlights, line)
-    }
 }
 
 /// 查询里单独的汉字和多字的子句，用来把单字命中的高亮收回成一个字。

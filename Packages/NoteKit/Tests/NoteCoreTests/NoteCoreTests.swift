@@ -136,15 +136,17 @@ struct InMemoryServiceTests {
         let repo = await InMemoryRepository.withSampleData()
         let search = InMemorySearchService(repository: repo)
 
-        let chinese = try await search.search(SearchQuery("表格"))
+        let chinese = try await search.search(SearchQuery("表格")).hits
         #expect(chinese.count == 1)
         let hit = try #require(chinese.first)
         #expect(String(hit.snippet[hit.highlights[0]]) == "表格")
 
-        #expect(try await search.search(SearchQuery("MIXED")).count == 1, "英文不区分大小写")
-        #expect(try await search.search(SearchQuery("需求评审")).first?.source == .title, "标题命中排在前面")
-        #expect(try await search.search(SearchQuery("已经不需要")).isEmpty, "默认不搜废纸篓")
-        #expect(try await search.search(SearchQuery("已经不需要", scope: .trash)).count == 1)
+        #expect(try await search.search(SearchQuery("MIXED")).hits.count == 1, "英文不区分大小写")
+        let review = try #require(try await search.search(SearchQuery("需求评审")).hits.first, "标题命中排在前面")
+        #expect(review.title == "项目 A 需求评审")
+        #expect(review.titleHighlights.map { String(review.title[$0]) } == ["需求评审"])
+        #expect(try await search.search(SearchQuery("已经不需要")).hits.isEmpty, "默认不搜废纸篓")
+        #expect(try await search.search(SearchQuery("已经不需要", filter: SearchFilter(inTrash: true))).hits.count == 1)
     }
 
     @Test func attachmentsAreDeduplicated() async throws {

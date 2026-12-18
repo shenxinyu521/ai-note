@@ -8,6 +8,21 @@ struct NoteListView: View {
     @Bindable var model: AppShellModel
 
     var body: some View {
+        VStack(spacing: 0) {
+            // 筛选条只在搜索时出现，平时不占地方（docs/04 第 5.2 节）
+            if model.isSearching { SearchFilterBar(model: model) }
+            list
+                .overlay {
+                    if model.notes.isEmpty { emptyState }
+                }
+        }
+        .background(NoteColor.listBackground)
+        .navigationTitle(listTitle)
+        .navigationSubtitle(listSubtitle)
+        .toolbar { listToolbar }
+    }
+
+    private var list: some View {
         // 每分钟刷新一次“18 分钟前”这类时间
         TimelineView(.everyMinute) { context in
             NoteListTable(
@@ -25,29 +40,29 @@ struct NoteListView: View {
                 },
                 onReturnKey: { model.send(.focus) },
                 onFindKey: { model.send(.find) },
+                onEscapeKey: {
+                    guard model.isSearching else { return false }
+                    model.cancelSearch()
+                    return true
+                },
                 menuItems: contextMenuItems,
                 thumbnails: model.thumbnails
             )
         }
-        .overlay {
-            if model.notes.isEmpty { emptyState }
-        }
-        .background(NoteColor.listBackground)
-        .navigationTitle(listTitle)
-        .navigationSubtitle(listSubtitle)
-        .toolbar { listToolbar }
     }
 
-    private var trimmedSearch: String {
-        model.searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
+    private var trimmedSearch: String { model.trimmedSearchText }
 
     private var listTitle: String {
         trimmedSearch.isEmpty ? model.navigationTitle : "搜索“\(trimmedSearch)”"
     }
 
+    /// 搜索时写一共搜到几篇；结果只列最相关的前 `SearchQuery.limit` 篇，搜到的更多时写明只列了几篇
     private var listSubtitle: String {
-        trimmedSearch.isEmpty ? "\(model.notes.count) 篇" : "找到 \(model.notes.count) 篇"
+        guard !trimmedSearch.isEmpty else { return "\(model.notes.count) 篇" }
+        let shown = model.notes.count
+        let total = max(model.searchTotalCount, shown)
+        return total > shown ? "找到 \(total) 篇，显示前 \(shown) 篇" : "找到 \(total) 篇"
     }
 
     // MARK: 工具栏
@@ -105,8 +120,14 @@ struct NoteListView: View {
     @ViewBuilder
     private var emptyState: some View {
         if !trimmedSearch.isEmpty {
-            ListEmptyState(
-                symbol: "magnifyingglass", title: "没有找到“\(trimmedSearch)”", message: "换个说法试试。")
+            if model.searchFilter.isEmpty {
+                ListEmptyState(
+                    symbol: "magnifyingglass", title: "没有找到“\(trimmedSearch)”", message: "换个说法试试。")
+            } else {
+                ListEmptyState(
+                    symbol: "magnifyingglass", title: "没有找到“\(trimmedSearch)”", message: "换个说法试试，或者清除筛选条件再搜。",
+                    action: ("清除筛选", { model.clearSearchFilter() }))
+            }
         } else {
             switch model.activeDestination {
             case .trash:

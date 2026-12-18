@@ -33,12 +33,12 @@ struct SearchFixture {
         return (note, blocks)
     }
 
-    func ids(_ text: String, scope: NoteQuery.Scope = .all, kinds: Set<NoteKind>? = nil) async throws -> Set<NoteID> {
-        Set(try await search.search(SearchQuery(text, scope: scope, kinds: kinds)).map(\.noteID))
+    func ids(_ text: String, filter: SearchFilter = SearchFilter()) async throws -> Set<NoteID> {
+        Set(try await search.search(SearchQuery(text, filter: filter)).hits.map(\.noteID))
     }
 
-    func hit(_ text: String, scope: NoteQuery.Scope = .all) async throws -> SearchHit? {
-        try await search.search(SearchQuery(text, scope: scope)).first
+    func hit(_ text: String, filter: SearchFilter = SearchFilter()) async throws -> SearchHit? {
+        try await search.search(SearchQuery(text, filter: filter)).hits.first
     }
 }
 

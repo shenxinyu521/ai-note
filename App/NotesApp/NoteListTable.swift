@@ -39,6 +39,9 @@ struct NoteCardContent: Equatable {
     var thumbnail: NoteThumbnail? = nil
     /// 元信息里显示的时间（按创建时间排序时是创建时间，其余是更新时间）
     let date: Date
+    /// 搜索时标题、摘要里命中的词（UTF-16 范围），用 `highlight` 底色标出（docs/04 第 5.2 节）
+    var titleHighlights: [NSRange] = []
+    var snippetHighlights: [NSRange] = []
 }
 
 /// 笔记列表：`NSTableView`，卡片和选中态自己画（docs/04 第 4 节）。
@@ -59,6 +62,8 @@ struct NoteListTable: NSViewRepresentable {
     let onReturnKey: () -> Void
     /// 列表有焦点时按 ⌘F：在当前笔记里查找
     let onFindKey: () -> Void
+    /// 列表有焦点时按 esc：搜索时清空搜索词（docs/04 第 5.2 节）。返回 false 表示不处理，交给系统
+    var onEscapeKey: () -> Bool = { false }
     /// 右键菜单：参数是要操作的笔记（右键点在选中的笔记上就是全部选中的，否则只是点的那篇）
     let menuItems: ([NoteID]) -> [NSMenuItem]
     /// 卡片缩略图的缓存（每个窗口一份）
@@ -128,6 +133,7 @@ struct NoteListTable: NSViewRepresentable {
             table.onDeleteKey = parent.onDeleteKey
             table.onReturnKey = parent.onReturnKey
             table.onFindKey = parent.onFindKey
+            table.onEscapeKey = parent.onEscapeKey
             parent.thumbnails.onLoad = { [weak self] thumbnail in self?.thumbnailDidLoad(thumbnail) }
 
             // 几千行时这里每次刷新都要走一遍，所以只比一遍：先比身份（笔记 ID），身份一样再找内容变了的行
@@ -417,6 +423,7 @@ final class NoteTableView: NSTableView {
     var onDeleteKey: (() -> Void)?
     var onReturnKey: (() -> Void)?
     var onFindKey: (() -> Void)?
+    var onEscapeKey: (() -> Bool)?
 
     /// ⌘F：系统的“查找…”只在正文有焦点时可用，列表有焦点时也让它在当前笔记里查找（docs/04 第 7.2 节）
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
@@ -485,6 +492,8 @@ final class NoteTableView: NSTableView {
             if !event.isARepeat { onReturnKey?() }
         case 51 where modifiers.isEmpty:  // ⌫
             if !event.isARepeat { onDeleteKey?() }
+        case 53 where modifiers.isEmpty:  // esc
+            if onEscapeKey?() != true { super.keyDown(with: event) }
         default:
             super.keyDown(with: event)
         }
@@ -689,7 +698,14 @@ final class NoteCardCellView: NSTableCellView {
         thumbnailView.isHidden = thumbnail == nil
         thumbnailView.image = thumbnailImage
         let title = content.title.isEmpty ? "未命名笔记" : content.title
-        titleLabel.stringValue = title
+        let titleParagraph = NSMutableParagraphStyle()
+        titleParagraph.lineBreakMode = .byTruncatingTail
+        titleLabel.attributedStringValue = Self.highlighted(
+            title, ranges: content.title.isEmpty ? [] : content.titleHighlights,
+            attributes: [
+                .font: NoteFont.headline.nsFont, .foregroundColor: NoteColor.primaryText.nsColor,
+                .paragraphStyle: titleParagraph,
+            ])
 
         // 加密笔记看不到正文，标题前放锁（docs/04 没有画加密笔记的卡片，照手写笔记的样子：图标 + 摘要位置写一个词）
         let symbol: String? =
@@ -711,8 +727,8 @@ final class NoteCardCellView: NSTableCellView {
         let paragraph = NSMutableParagraphStyle()
         paragraph.lineSpacing = NoteFont.snippetLineSpacing
         paragraph.lineBreakMode = .byWordWrapping
-        snippetLabel.attributedStringValue = NSAttributedString(
-            string: snippet,
+        snippetLabel.attributedStringValue = Self.highlighted(
+            snippet, ranges: content.snippetHighlights,
             attributes: [
                 .font: NoteFont.snippet.nsFont, .foregroundColor: NoteColor.secondaryText.nsColor,
                 .paragraphStyle: paragraph,
@@ -746,6 +762,17 @@ final class NoteCardCellView: NSTableCellView {
         if note.isPinned, !note.isTrashed { spoken.append("已置顶") }
         setAccessibilityLabel(spoken.joined(separator: "，"))
         needsLayout = true
+    }
+
+    /// 文字加上搜索命中的 `highlight` 底色。范围超出文字的跳过
+    static func highlighted(
+        _ text: String, ranges: [NSRange], attributes: [NSAttributedString.Key: Any]
+    ) -> NSAttributedString {
+        let result = NSMutableAttributedString(string: text, attributes: attributes)
+        for range in ranges where range.length > 0 && NSMaxRange(range) <= result.length {
+            result.addAttribute(.backgroundColor, value: NoteColor.highlight.nsColor, range: range)
+        }
+        return result
     }
 
     /// 缩略图加载好了

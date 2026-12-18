@@ -154,7 +154,7 @@ private actor ControlledSearchService: SearchService {
         errors[query] = error
     }
 
-    func search(_ query: SearchQuery) async throws -> [SearchHit] {
+    func search(_ query: SearchQuery) async throws -> SearchResults {
         queries.append(query.text)
         if let gate = gates[query.text] {
             await gate.enterAndWait()
@@ -366,7 +366,7 @@ struct AppShellModelTests {
         await taskA.value
         #expect(model.notes.map(\.id) == [noteB.id])
         #expect(model.selectedNoteID == noteB.id)
-        #expect(model.searchSnippets[noteA.id] == nil)
+        #expect(model.searchHits[noteA.id] == nil)
         #expect(model.errorMessage == nil)
 
         // 验证已取消的失败查询也不会污染错误提示
