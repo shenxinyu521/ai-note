@@ -43,6 +43,8 @@ public struct NoteLibrary: Sendable {
     ///   建不成时抛 `NoteLibraryOpenError.cannotCreate`。
     /// - **库在但打不开**（文件损坏、没有权限、版本比 App 新、只剩 `-wal`……）：抛 `cannotOpen` 或
     ///   `newerVersion`，**绝不新建空库**，也不迁移、不修改原来的文件。调用方应该显示错误并停下。
+    /// - **库能读、写不进去**（文件或磁盘只读、系统不让这个版本的 App 改它）：抛 `readOnly`，不返回一个
+    ///   只能读的库，免得用户以为存上了。调用方同样显示错误并停下。
     ///
     /// 打开成功后清理 `attachments/.incoming/`、`ink/.incoming/` 里超过 `staleTemporaryFileAge` 的临时文件。
     /// 会读写磁盘、跑迁移，不要在主线程上调。
@@ -76,6 +78,11 @@ public struct NoteLibrary: Sendable {
                 repository = try GRDBNoteRepository(databaseURL: database, extensions: extensions)
             } catch let error as UnknownMigrationsError {
                 throw .newerVersion(database: database, unknownMigrations: error.identifiers)
+            } catch let error as DatabaseError where error.resultCode == .SQLITE_READONLY {
+                // 打开失败时连接已经关了，这时再试着读写打开文件，看看是哪个文件、为什么写不了
+                let denied = [database, wal].lazy.compactMap(writeAccessProblem(of:)).first
+                throw .readOnly(
+                    database: database, reason: [describe(error), denied].compactMap(\.self).joined(separator: "\n"))
             } catch {
                 throw .cannotOpen(database: database, reason: describe(error))
             }
@@ -111,6 +118,24 @@ public struct NoteLibrary: Sendable {
         }
     }
 
+    /// 试着读写打开文件（不写任何东西），打不开时说明是哪个文件、为什么，比如系统不让写是 `EPERM`，
+    /// 文件权限只读是 `EACCES`，磁盘只读是 `EROFS`。文件不存在时返回 nil。
+    ///
+    /// 只能在库的连接都关掉以后调用：进程关掉一个文件的任何一个描述符，都会放掉 SQLite 在这个文件上的锁。
+    private static func writeAccessProblem(of url: URL) -> String? {
+        url.withUnsafeFileSystemRepresentation { path in
+            guard let path else { return nil }
+            let descriptor = Darwin.open(path, O_RDWR | O_CLOEXEC)
+            if descriptor >= 0 {
+                Darwin.close(descriptor)
+                return nil
+            }
+            let code = errno
+            guard code != ENOENT else { return nil }
+            return "\(url.lastPathComponent)：\(describe(POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)))"
+        }
+    }
+
     /// 给人看的技术细节，放进错误页里可以复制的那一段。
     static func describe(_ error: any Error) -> String {
         if let error = error as? DatabaseError {
@@ -129,19 +154,22 @@ public enum NoteLibraryOpenError: Error, Equatable, CustomStringConvertible {
     case cannotOpen(database: URL, reason: String)
     /// 笔记库是更新版本的 App 写的，里面有这个版本不认识的迁移。原来的文件没有动过。
     case newerVersion(database: URL, unknownMigrations: [String])
+    /// 笔记库能读，但写不进去：文件或磁盘只读，或者系统不让这个进程写（比如开发版换了签名，见
+    /// docs/spikes/C-24-只读笔记库.md）。打开了也存不上，所以不打开。原来的文件没有动过。
+    case readOnly(database: URL, reason: String)
 
     /// 出问题的文件或目录
     public var url: URL {
         switch self {
         case .cannotCreate(let directory, _): directory
-        case .cannotOpen(let database, _), .newerVersion(let database, _): database
+        case .cannotOpen(let database, _), .newerVersion(let database, _), .readOnly(let database, _): database
         }
     }
 
     /// 技术细节（错误码、不认识的迁移名）
     public var reason: String {
         switch self {
-        case .cannotCreate(_, let reason), .cannotOpen(_, let reason): reason
+        case .cannotCreate(_, let reason), .cannotOpen(_, let reason), .readOnly(_, let reason): reason
         case .newerVersion(_, let unknown): "数据库里有这个版本不认识的迁移：\(unknown.joined(separator: "、"))"
         }
     }
