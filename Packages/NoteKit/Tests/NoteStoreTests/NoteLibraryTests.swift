@@ -135,6 +135,67 @@ struct NoteLibraryTests {
         }
     }
 
+    /// 怎么把库弄成写不进去的样子。沙盒不让写时，SQLite 读写打开库文件和 -wal 都被拒，和这里文件只读的效果一样：
+    /// 悄悄退成只读打开，要等第一次写才报错（C-24）。
+    enum ReadOnlySetup: String, CaseIterable, CustomTestStringConvertible {
+        /// 上一次没正常退出，最近的修改还在 -wal 里。这时只试开写事务（BEGIN IMMEDIATE）发现不了只读
+        case databaseWithWAL = "库文件只读，-wal 还在"
+        case databaseWithoutWAL = "库文件只读，没有 -wal"
+        case everything = "库目录和库文件、-wal、-shm 都只读"
+
+        var testDescription: String { rawValue }
+    }
+
+    @Test(arguments: ReadOnlySetup.allCases)
+    func readOnlyLibraryIsReportedNotOpened(_ setup: ReadOnlySetup) async throws {
+        try await withLibraryDirectory { source in
+            let manager = FileManager.default
+            let directory = source.deletingLastPathComponent().appending(component: "只读的库", directoryHint: .isDirectory)
+            let names = ["library.sqlite", "library.sqlite-wal", "library.sqlite-shm"]
+            do {
+                let library = try NoteLibrary.open(at: source)
+                try await library.repository.create(Note(notebookID: UUID(), title: "之前写的"), blocks: [])
+                // 库还开着时抄一份：最近的修改还在 -wal 里，相当于进程被杀掉时留下的样子
+                try manager.createDirectory(at: directory, withIntermediateDirectories: false)
+                for name in setup == .databaseWithoutWAL ? ["library.sqlite"] : names {
+                    try manager.copyItem(
+                        at: source.appending(component: name), to: directory.appending(component: name))
+                }
+            }
+            defer {
+                try? manager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: directory.path)
+                for name in names {
+                    try? manager.setAttributes(
+                        [.posixPermissions: 0o644], ofItemAtPath: directory.appending(path: name).path)
+                }
+            }
+            let readOnly = setup == .everything ? names : ["library.sqlite"]
+            for name in readOnly where manager.fileExists(atPath: directory.appending(component: name).path) {
+                try manager.setAttributes(
+                    [.posixPermissions: 0o444], ofItemAtPath: directory.appending(component: name).path)
+            }
+            if setup == .everything {
+                try manager.setAttributes([.posixPermissions: 0o555], ofItemAtPath: directory.path)
+            }
+            // -shm 只是 -wal 的索引，SQLite 打开时会重建，不算数据
+            let before = try ["library.sqlite", "library.sqlite-wal"]
+                .filter { manager.fileExists(atPath: directory.appending(component: $0).path) }
+                .map { ($0, try Data(contentsOf: directory.appending(component: $0))) }
+
+            let database = NoteLibrary.databaseURL(in: directory)
+            #expect {
+                try NoteLibrary.open(at: directory)
+            } throws: { error in
+                guard case NoteLibraryOpenError.readOnly(let url, let reason) = error else { return false }
+                // 技术细节里有 SQLite 的错误，还有是哪个文件、为什么写不了
+                return url == database && reason.contains("SQLite 错误 8") && reason.contains("library.sqlite：")
+            }
+            for (name, data) in before {
+                #expect(try Data(contentsOf: directory.appending(component: name)) == data, "\(name) 一个字节都不能动")
+            }
+        }
+    }
+
     @Test func cannotCreateWhenParentIsReadOnly() async throws {
         try await withLibraryDirectory { directory in
             // 上级目录只读：第一次启动建不了库目录

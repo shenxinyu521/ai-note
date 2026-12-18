@@ -3,8 +3,8 @@ import NoteDesign
 import NoteStore
 import SwiftUI
 
-/// 笔记库打不开时，整个窗口显示这一页并停在这里（docs/04 第 5.11 节）。
-/// App 不会新建空库，用户只能复制错误信息、去访达里看看，或者退出。
+/// 笔记库打不开、或者只能读写不进去时，整个窗口显示这一页并停在这里（docs/04 第 5.11 节）。
+/// App 不会新建空库，也不会打开一个存不上的库让用户接着编辑；用户只能复制错误信息、去访达里看看，或者退出。
 struct LibraryErrorView: View {
     let error: NoteLibraryOpenError
 
@@ -70,6 +70,7 @@ struct LibraryErrorView: View {
         switch error {
         case .cannotCreate: "没能新建笔记库"
         case .cannotOpen, .newerVersion: "笔记库打不开"
+        case .readOnly: "笔记库现在只能读"
         }
     }
 
@@ -81,6 +82,11 @@ struct LibraryErrorView: View {
             "数据库文件可能损坏了，或者 App 没有权限读取它。为了不覆盖原来的数据，App 没有新建空的笔记库。"
         case .newerVersion:
             "这个笔记库是用更新版本的 App 写过的，当前版本不认识。为了不覆盖原来的数据，App 没有新建空的笔记库。请用新版本的 App 打开。"
+        case .readOnly:
+            // C-24：沙盒不让写时 SQLite 会悄悄只读打开，App 照常显示，第一次保存才报错
+            "笔记都还在，但 App 现在写不进笔记库，新建和修改都存不上。为了不让你以为存上了，App 停在这里，没有改动笔记库。"
+                + "可能是笔记库文件或所在的磁盘被设成了只读，也可能是 macOS 这次没有允许 App 修改它。"
+                + "请退出后重新打开 App；还是这样的话，看看笔记库文件是不是被设成了只读。"
         }
     }
 
@@ -103,6 +109,17 @@ struct LibraryErrorView: View {
         error: .cannotOpen(
             database: NoteLibrary.databaseURL(in: NoteLibrary.defaultDirectory),
             reason: "SQLite 错误 26：file is not a database")
+    )
+    .frame(width: 900, height: 600)
+}
+
+#Preview("只能读") {
+    LibraryErrorView(
+        error: .readOnly(
+            database: NoteLibrary.databaseURL(in: NoteLibrary.defaultDirectory),
+            reason:
+                "SQLite 错误 8：attempt to write a readonly database\nlibrary.sqlite：Operation not permitted（NSPOSIXErrorDomain 1）"
+        )
     )
     .frame(width: 900, height: 600)
 }

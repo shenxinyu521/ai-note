@@ -8,8 +8,10 @@ public struct GRDBNoteRepository: NoteRepository {
     package let writer: any DatabaseWriter
 
     /// - Parameter extensions: 其它后端模块挂到这个库上的分词器和迁移，见 `NoteStoreExtension`。
+    /// - Throws: 库写不进去时抛 `DatabaseError`（`resultCode` 是 `SQLITE_READONLY`），不会打开成一个只能读的库。
     public init(databaseURL: URL, extensions: [NoteStoreExtension] = []) throws {
         let pool = try DatabasePool(path: databaseURL.path, configuration: Self.configuration(extensions))
+        try Self.requireWritable(pool)
         // DatabasePool 使用 WAL。每次提交都同步日志，包括尚未 checkpoint 的最近一次编辑。
         try pool.writeWithoutTransaction { try $0.execute(sql: "PRAGMA synchronous = FULL") }
         try self.init(writer: pool, extensions: extensions)
@@ -22,6 +24,19 @@ public struct GRDBNoteRepository: NoteRepository {
     private init(writer: any DatabaseWriter, extensions: [NoteStoreExtension]) throws {
         try StoreSchema.migrate(writer, extensions: extensions)
         self.writer = writer
+    }
+
+    /// 确认库真的写得进去，写不进去抛 `SQLITE_READONLY`（C-24）。
+    ///
+    /// 文件写不进去时（文件或磁盘只读、系统不让这个进程写），SQLite 会悄悄退成只读打开，要等第一次写才报错，
+    /// 用户在这之前写的都存不上。只开写事务试不出来：主文件只读、`-wal` 还在时 `BEGIN IMMEDIATE` 照样成功。
+    /// 所以真写一次：把 `user_version` 原样写回去，内容不变，但会往 `-wal` 里提交一页。
+    /// 放在迁移前面，旧库要升级时也报只读，而不是迁移失败。
+    private static func requireWritable(_ writer: any DatabaseWriter) throws {
+        try writer.writeWithoutTransaction { db in
+            let version = try Int.fetchOne(db, sql: "PRAGMA user_version") ?? 0
+            try db.execute(sql: "PRAGMA user_version = \(version)")
+        }
     }
 
     private static func configuration(_ extensions: [NoteStoreExtension]) -> Configuration {
