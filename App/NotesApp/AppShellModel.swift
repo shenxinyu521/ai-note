@@ -57,7 +57,11 @@ final class AppShellModel {
     let thumbnails: NoteThumbnailCache
 
     var selection: SidebarDestination? = .all {
-        didSet { fallBackFromMissingTag() }
+        didSet {
+            fallBackFromMissingTag()
+            // 搜索中换了侧栏：笔记本、标签条件跟着侧栏换（docs/04 第 5.2 节）
+            if selection != oldValue, isSearching { fillSearchFilterFromSidebar() }
+        }
     }
     /// 编辑区显示的笔记（多选时是最后点的那篇）
     var selectedNoteID: NoteID? {
@@ -97,8 +101,17 @@ final class AppShellModel {
     }
     var sort: NoteQuery.Sort = .updatedDescending
     var kindFilter: NoteKind?
-    var searchText: String = ""
+    var searchText: String = "" {
+        didSet {
+            let wasSearching = !oldValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            if !wasSearching, isSearching { searchDidBegin() } else if wasSearching, !isSearching { searchDidEnd() }
+        }
+    }
     var isSearchPresented: Bool = false
+    /// 筛选条的条件，只在搜索时用；开始搜索时按侧栏填上笔记本或标签，搜索结束时清空
+    var searchFilter = SearchFilterState()
+    /// 一共搜到几篇（不受结果条数限制，列表头部的“找到 N 篇”）
+    private(set) var searchTotalCount = 0
 
     var notebooks: [Notebook] = []
     /// 列表里的笔记（`observeListItems`）。笔记多时限制刷新频率，最多比数据库晚 `listRefreshInterval`，
@@ -112,7 +125,8 @@ final class AppShellModel {
     }
     /// 列表卡片的摘要、第一张图片、手写画布（C-22 的 `observeListItems`），按笔记 ID
     var previews: [NoteID: NoteListPreview] = [:]
-    var searchSnippets: [NoteID: String] = [:]
+    /// 搜索结果在卡片上要标出的摘要和标题，按笔记 ID
+    private(set) var searchHits: [NoteID: SearchCardHighlight] = [:]
     /// 侧栏篇数（C-22 的 `observeNoteCounts`）
     var counts = NoteCounts()
     /// 全部笔记和废纸篓（`observeNotes`，不限制刷新频率）。某篇笔记现在的状态从这里取，见 `latestNote(_:)`
@@ -162,6 +176,10 @@ final class AppShellModel {
     @ObservationIgnored var listRefreshThrottleCount = 2_000
     /// 上一次真正查询时的搜索词（去掉首尾空白）：搜索词没变时不用再等防抖
     @ObservationIgnored private var lastQueriedSearchText: String?
+    /// 开始搜索前编辑区显示的笔记，esc 时回到这里（见 `searchDidEnd`）
+    @ObservationIgnored private var selectionBeforeSearch: NoteID?
+    /// 搜索中用户自己在列表里选过笔记（点击、上下键）：结束搜索时留在选的这篇，不回到搜索前的那篇
+    @ObservationIgnored private var pickedNoteDuringSearch = false
     @ObservationIgnored private var backlinksGeneration: UInt64 = 0
     /// 排队写入失败的次数（退出前据此判断有没有没存上的修改）
     @ObservationIgnored private var failedWriteCount: UInt64 = 0
@@ -191,7 +209,8 @@ final class AppShellModel {
     }
 
     var scopeTaskKey: String {
-        "\(activeDestination)|\(sort)|\(String(describing: kindFilter))|\(searchText)"
+        let filter = isSearching ? "\(searchFilter)" : ""
+        return "\(activeDestination)|\(sort)|\(String(describing: kindFilter))|\(searchText)|\(filter)"
     }
 
     var selectedNote: Note? {
@@ -413,15 +432,16 @@ final class AppShellModel {
         listQueryGeneration &+= 1
         let generation = listQueryGeneration
         let expectedKey = scopeTaskKey
-        let query = currentQuery
-        let trimmed = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = trimmedSearchText
+        // 搜索时订阅的列表要包含筛选条件可能搜到的全部笔记，结果按笔记 ID 从里面取卡片（见 `searchListQuery`）
+        let query = trimmed.isEmpty ? currentQuery : searchListQuery
 
         func isCurrent() -> Bool {
             !Task.isCancelled && listQueryGeneration == generation && scopeTaskKey == expectedKey
         }
 
         // 搜索词改了先停一下再搜，连续打字时只搜最后一次（改搜索词会取消这个任务重新开始）。
-        // 只切了范围、排序或类型筛选时搜索词没变，直接搜：等的这段时间列表里还是上一个范围的结果
+        // 只切了范围、排序或筛选条件时搜索词没变，直接搜：等的这段时间列表里还是上一个范围的结果
         if !trimmed.isEmpty, trimmed != lastQueriedSearchText {
             try? await Task.sleep(for: searchDebounce)
             guard isCurrent() else { return }
@@ -434,28 +454,27 @@ final class AppShellModel {
             let keepsSelection = selectionChangedWhileWaiting
             selectionChangedWhileWaiting = false
             if trimmed.isEmpty {
-                applyListResult(items: latest, snippets: [:], error: nil, keepsSelection: keepsSelection)
+                applyListResult(items: latest, keepsSelection: keepsSelection)
             } else {
                 do {
-                    let searchQuery = SearchQuery(trimmed, scope: query.scope, kinds: query.kinds)
-                    let hits = try await dependencies.search.search(searchQuery)
+                    // 每次都按现在的时间换算日期条件：开着 App 过了零点，“今天”也跟着变
+                    let results = try await dependencies.search.search(searchQuery(text: trimmed, now: .now))
                     guard isCurrent() else { return }
-                    // 按结果的顺序排；摘要只用正文的命中，标题命中时卡片上已经有标题了
-                    var snippets: [NoteID: String] = [:]
+                    // 按结果的顺序排，每篇一条
+                    var highlights: [NoteID: SearchCardHighlight] = [:]
                     var orderedIDs: [NoteID] = []
-                    var seen: Set<NoteID> = []
-                    for hit in hits {
-                        if seen.insert(hit.noteID).inserted { orderedIDs.append(hit.noteID) }
-                        if hit.source != .title, snippets[hit.noteID] == nil { snippets[hit.noteID] = hit.snippet }
+                    for hit in results.hits where highlights[hit.noteID] == nil {
+                        orderedIDs.append(hit.noteID)
+                        highlights[hit.noteID] = SearchCardHighlight(hit)
                     }
-                    let byID = Dictionary(uniqueKeysWithValues: latest.map { ($0.id, $0) })
+                    let byID = Dictionary(latest.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
                     applyListResult(
-                        items: orderedIDs.compactMap { byID[$0] }, snippets: snippets, error: nil,
-                        keepsSelection: keepsSelection)
+                        items: orderedIDs.compactMap { byID[$0] },
+                        search: (highlights, results.totalCount), keepsSelection: keepsSelection)
                 } catch {
                     guard isCurrent() else { return }
                     applyListResult(
-                        items: [], snippets: [:], error: "搜索失败：\(error.localizedDescription)",
+                        items: [], search: ([:], 0), error: "搜索失败：\(error.localizedDescription)",
                         keepsSelection: keepsSelection)
                 }
             }
@@ -471,6 +490,28 @@ final class AppShellModel {
                 selectionChangedWhileWaiting = selectedNoteID != selectedBefore
             }
         }
+    }
+
+    /// 开始搜索（搜索词从空变成不空）：记下编辑区的笔记，按侧栏填筛选条
+    private func searchDidBegin() {
+        selectionBeforeSearch = selectedNoteID
+        pickedNoteDuringSearch = false
+        searchFilter = SearchFilterState()
+        fillSearchFilterFromSidebar()
+    }
+
+    /// 结束搜索（esc、点搜索框的 ×、删光搜索词）：清空筛选条，回到搜索前的位置。
+    /// 搜索中自己选过笔记的，留在选的那篇（找到了要找的笔记）；没选过的，回到搜索前编辑区的那篇。
+    /// 列表回到侧栏的范围，选中的笔记在里面时会滚到它（`NoteListTable` 按选中滚动）
+    private func searchDidEnd() {
+        searchFilter = SearchFilterState()
+        searchHits = [:]
+        searchTotalCount = 0
+        if !pickedNoteDuringSearch, let previous = selectionBeforeSearch, latestNote(previous) != nil {
+            selectedNoteID = previous
+        }
+        selectionBeforeSearch = nil
+        pickedNoteDuringSearch = false
     }
 
     func observeSelectedNoteDetail() async {
@@ -494,12 +535,16 @@ final class AppShellModel {
         backlinksState = NoteBacklinksState(noteID: targetID, backlinks: hits)
     }
 
-    /// - Parameter keepsSelection: 列表里找不到选中的笔记时也不挪走选中（这次的结果可能比选中旧）
+    /// - Parameters:
+    ///   - search: 搜索时的卡片高亮和一共搜到几篇；不在搜索时是 nil
+    ///   - keepsSelection: 列表里找不到选中的笔记时也不挪走选中（这次的结果可能比选中旧）
     private func applyListResult(
-        items: [NoteListItem], snippets: [NoteID: String], error: String?, keepsSelection: Bool = false
+        items: [NoteListItem], search: (highlights: [NoteID: SearchCardHighlight], total: Int)? = nil,
+        error: String? = nil, keepsSelection: Bool = false
     ) {
         let newNotes = items.map(\.note)
-        searchSnippets = snippets
+        searchHits = search?.highlights ?? [:]
+        searchTotalCount = search?.total ?? 0
         previews = Dictionary(items.map { ($0.id, $0.preview) }, uniquingKeysWith: { first, _ in first })
         notes = newNotes
         if let error { errorMessage = error }
@@ -517,6 +562,7 @@ final class AppShellModel {
 
     /// 列表里选中变了（点击、⌘ 点、⇧ 点、上下键）
     func selectNotes(_ ids: Set<NoteID>, primary: NoteID?) {
+        if isSearching { pickedNoteDuringSearch = true }
         selectedNoteIDs = ids
         let primary = primary.flatMap { ids.contains($0) ? $0 : nil } ?? notes.first { ids.contains($0.id) }?.id
         if selectedNoteID != primary { selectedNoteID = primary }
@@ -545,7 +591,6 @@ final class AppShellModel {
     /// - 按标题排：有置顶时分“置顶”和“笔记”两组。
     /// - 搜索结果按相关程度排、废纸篓按删除时间排，都不分组。
     func listRows(now: Date, calendar: Calendar = .current) -> [NoteListRow] {
-        let isSearching = !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let inTrash = activeDestination == .trash
         let notebookNames = Dictionary(notebooks.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
         let startOfToday = calendar.startOfDay(for: now)
@@ -580,12 +625,17 @@ final class AppShellModel {
                 }
             }
             let preview = previews[note.id] ?? .empty
+            let title = displayTitle(for: note)
+            // 搜索命中：摘要换成命中处的片段，标题和摘要里命中的词标出来（docs/04 第 5.2 节）
+            let hit = isSearching ? searchHits[note.id] : nil
+            let titleHighlights = hit.flatMap { $0.title.text == title ? $0.title.ranges : nil } ?? []
             rows.append(
                 .note(
                     NoteCardContent(
-                        note: note, title: displayTitle(for: note), notebookName: notebookNames[note.notebookID],
-                        snippet: searchSnippets[note.id] ?? Self.cardSnippet(note: note, preview: preview),
-                        thumbnail: Self.cardThumbnail(note: note, preview: preview), date: date)))
+                        note: note, title: title, notebookName: notebookNames[note.notebookID],
+                        snippet: hit?.snippet?.text ?? Self.cardSnippet(note: note, preview: preview),
+                        thumbnail: Self.cardThumbnail(note: note, preview: preview), date: date,
+                        titleHighlights: titleHighlights, snippetHighlights: hit?.snippet?.ranges ?? [])))
         }
         return rows
     }

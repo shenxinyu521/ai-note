@@ -55,9 +55,9 @@ struct ListPreviewMigrationTests {
         try await repo.update(renamed)
         #expect(
             try await repo.writer.read { db in try Int.fetchOne(db, sql: "SELECT count(*) FROM search_pending") } == 1)
-        #expect(try await search.search(SearchQuery("冲突副本")).map(\.noteID) == [note.id])
-        #expect(try await search.search(SearchQuery("升级之后")).map(\.noteID) == [note.id])
-        #expect(try await search.search(SearchQuery("离线优先")).isEmpty, "旧正文应从索引里去掉")
+        #expect(try await search.search(SearchQuery("冲突副本")).hits.map(\.noteID) == [note.id])
+        #expect(try await search.search(SearchQuery("升级之后")).hits.map(\.noteID) == [note.id])
+        #expect(try await search.search(SearchQuery("离线优先")).hits.isEmpty, "旧正文应从索引里去掉")
         #expect(try await repo.listItems(in: NoteQuery()).first?.preview.summary == "块级同步和冲突副本")
     }
 

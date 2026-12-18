@@ -1,6 +1,7 @@
 import Foundation
 import GRDB
 import NoteCore
+import NoteCoreTesting
 import NoteStore
 import Testing
 
@@ -165,6 +166,10 @@ struct ListPreviewTests {
     ///   篇数：计时 40 次，中位数和 P95 都 < 50 ms。真的变慢了每次都慢，中位数就超；机器偶尔卡一下只影响一两次；
     /// - 连预热在内，任何一次都不超过要求的 5 倍（一页 500 ms，篇数 250 ms）：挡住只偶尔出现、但慢得多的退化。
     @Test func tenThousandNotes() async throws {
+        try await PerformanceTestGate.exclusively { try await measureTenThousandNotes() }
+    }
+
+    private func measureTenThousandNotes() async throws {
         try await withDirectory { directory in
             let fixture = TenThousandNotes()
             do {

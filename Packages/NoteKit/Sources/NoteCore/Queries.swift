@@ -82,19 +82,58 @@ public struct LinkHit: Hashable, Sendable {
 
 // MARK: - 搜索
 
+/// 搜索的筛选条件（C-14）。各项之间是“并且”，nil 表示这一项不限。
+///
+/// 笔记本和标签的算法和侧栏篇数（`NoteCounts`）一样：笔记本包括它没删除的各级子笔记本，标签包括各级子标签。
+public struct SearchFilter: Hashable, Sendable {
+    /// true 只搜废纸篓里的笔记，false 只搜不在废纸篓里的：废纸篓里的笔记只在废纸篓里搜得到
+    public var inTrash: Bool
+    /// 在这个笔记本和它的子笔记本里
+    public var notebook: NotebookID?
+    /// 带这个标签或它的子标签；按 `Tag.normalize` 规范化后再比，不是有效标签时什么都搜不到
+    public var tag: String?
+    /// 笔记类型；空集合什么都搜不到
+    public var kinds: Set<NoteKind>?
+    /// 修改时间（`Note.updatedAt`）在这个范围里：含开头，不含结尾。界面上的“今天”“最近 7 天”由 App 换算成范围
+    public var modified: Range<Date>?
+
+    public init(
+        inTrash: Bool = false, notebook: NotebookID? = nil, tag: String? = nil, kinds: Set<NoteKind>? = nil,
+        modified: Range<Date>? = nil
+    ) {
+        self.inTrash = inTrash
+        self.notebook = notebook
+        self.tag = tag
+        self.kinds = kinds
+        self.modified = modified
+    }
+}
+
 public struct SearchQuery: Hashable, Sendable {
     public var text: String
-    /// 在哪些笔记里搜；废纸篓（.trash）也可以搜
-    public var scope: NoteQuery.Scope
-    public var kinds: Set<NoteKind>?
+    public var filter: SearchFilter
+    /// 最多返回几条结果；`SearchResults.totalCount` 不受它限制
     public var limit: Int
 
-    public init(_ text: String, scope: NoteQuery.Scope = .all, kinds: Set<NoteKind>? = nil, limit: Int = 50) {
+    public init(_ text: String, filter: SearchFilter = SearchFilter(), limit: Int = 50) {
         self.text = text
-        self.scope = scope
-        self.kinds = kinds
+        self.filter = filter
         self.limit = limit
     }
+}
+
+public struct SearchResults: Hashable, Sendable {
+    /// 按 score 降序，最多 `SearchQuery.limit` 条，每篇笔记最多一条
+    public var hits: [SearchHit]
+    /// 满足条件的笔记一共几篇，不受 `limit` 限制（列表头部的“找到 N 篇”）
+    public var totalCount: Int
+
+    public init(hits: [SearchHit], totalCount: Int) {
+        self.hits = hits
+        self.totalCount = totalCount
+    }
+
+    public static let empty = SearchResults(hits: [], totalCount: 0)
 }
 
 public struct SearchHit: Hashable, Sendable {
@@ -110,6 +149,10 @@ public struct SearchHit: Hashable, Sendable {
     public var snippet: String
     /// 命中词在 snippet 里的位置，用于高亮
     public var highlights: [Range<String.Index>]
+    /// 笔记的标题。不管命中在哪里都给，卡片标题的高亮用
+    public var title: String
+    /// 命中词在 `title` 里的位置；标题里没有命中时是空的
+    public var titleHighlights: [Range<String.Index>]
     /// 越大越相关
     public var score: Double
 
@@ -119,6 +162,8 @@ public struct SearchHit: Hashable, Sendable {
         source: Source,
         snippet: String,
         highlights: [Range<String.Index>],
+        title: String = "",
+        titleHighlights: [Range<String.Index>] = [],
         score: Double
     ) {
         self.noteID = noteID
@@ -126,6 +171,8 @@ public struct SearchHit: Hashable, Sendable {
         self.source = source
         self.snippet = snippet
         self.highlights = highlights
+        self.title = title
+        self.titleHighlights = titleHighlights
         self.score = score
     }
 }

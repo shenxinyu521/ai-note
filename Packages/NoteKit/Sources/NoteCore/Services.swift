@@ -130,9 +130,17 @@ public protocol InkStore: Sendable {
 
 // MARK: - 搜索、同步、AI
 
+/// SearchServiceContract 会逐条检查下面写的行为。
 public protocol SearchService: Sendable {
-    /// 结果按 score 降序。加密笔记永远不出现在结果里。
-    func search(_ query: SearchQuery) async throws -> [SearchHit]
+    /// 在 `query.filter` 选出的笔记里搜 `query.text`。
+    /// - 搜标题和正文的文字，不区分大小写。搜索词按空白分成几个词，每个词都要命中（在标题或正文里都行）。
+    /// - 结果按 score 降序，每篇笔记最多一条，最多 `query.limit` 条；`totalCount` 是一共命中几篇，不受 limit 限制。
+    /// - 加密笔记永远不出现在结果里，也不算进 `totalCount`。
+    /// - 正文有命中时 `source` 是 `.body`，`snippet` 从正文里第一个命中处往前留几个字开始截取，前面截掉了文字时以“…”开头；
+    ///   只有标题命中时 `source` 是 `.title`，`snippet` 是标题。
+    /// - 不管命中在哪里，`title` 都是笔记的标题，`titleHighlights` 标出标题里命中的词。
+    /// - 搜索词没有可搜的字（空白、纯标点）或者 `limit` 不大于 0 时，返回 `SearchResults.empty`。
+    func search(_ query: SearchQuery) async throws -> SearchResults
 }
 
 public protocol SyncService: Sendable {

@@ -44,41 +44,18 @@ extension GRDBNoteRepository {
         return try SQLRequest<Stored<Note>>(literal: noteSelection + filter).fetchAll(db).map(\.model)
     }
 
-    /// 查询条件和排序：`WHERE … ORDER BY …`，接在 `FROM notes` 后面，列名都指 notes 表。
+    /// 查询条件和排序：`WHERE … ORDER BY …`，接在 `FROM notes` 后面。条件见 `NoteConditions`。
     /// nil 表示一篇都查不到（标签无效）。
     private static func filter(_ query: NoteQuery) -> SQL? {
-        var sql: SQL = query.scope == .trash ? " WHERE deletedAt IS NOT NULL" : " WHERE deletedAt IS NULL"
-        switch query.scope {
-        case .all, .trash: break
-        case .pinned: sql += " AND isPinned"
-        case .notebook(let root, false): sql += " AND notebookID = \(root)"
-        case .notebook(let root, true):
-            sql += """
-                 AND notebookID IN (
-                    WITH RECURSIVE tree(id) AS (
-                        SELECT \(root) UNION
-                        SELECT n.id FROM notebooks n JOIN tree t ON n.parentID = t.id WHERE n.deletedAt IS NULL
-                    ) SELECT id FROM tree
-                )
-                """
-        case .tag(let raw):
-            guard let tag = Tag.normalize(raw)?.precomposedStringWithCanonicalMapping else { return nil }
-            // 在二进制排序中，所有以「tag/」开头的子标签都在 [tag/, tag0) 内。
-            sql += """
-                 AND id IN (SELECT noteID FROM note_tags WHERE tag = \(tag) OR (tag >= \(tag + "/") AND tag < \(tag + "0")))
-                """
-        }
-        if let kinds = query.kinds {
-            sql += " AND kind IN \(kinds.map(\.rawValue))"
-        }
-        sql += " ORDER BY "
-        if query.pinnedFirst && query.scope != .trash { sql += "isPinned DESC, " }
+        guard let condition = NoteConditions(query).sql else { return nil }
+        var sql: SQL = " WHERE " + condition + " ORDER BY "
+        if query.pinnedFirst && query.scope != .trash { sql += "notes.isPinned DESC, " }
         switch query.sort {
-        case .updatedDescending: sql += "updatedAt DESC"
-        case .createdDescending: sql += "createdAt DESC"
-        case .titleAscending: sql += "title COLLATE swiftLocalizedStandardCompare"
+        case .updatedDescending: sql += "notes.updatedAt DESC"
+        case .createdDescending: sql += "notes.createdAt DESC"
+        case .titleAscending: sql += "notes.title COLLATE swiftLocalizedStandardCompare"
         }
-        sql += ", id"
+        sql += ", notes.id"
         return sql
     }
 
@@ -91,8 +68,7 @@ extension GRDBNoteRepository {
         return try await writer.read { db in try Self.listItems(db, query, offset: offset, limit: limit) }
     }
 
-    /// 和 `notes` 同样的条件和排序，多读预览的三列（`ListPreviewStore`）。预览表的列名和 notes 表的不重名，
-    /// `filter` 里不带表名的列照样指 notes 表。
+    /// 和 `notes` 同样的条件和排序，多读预览的三列（`ListPreviewStore`）。
     private static func listItems(_ db: Database, _ query: NoteQuery, offset: Int, limit: Int?) throws
         -> [NoteListItem]
     {

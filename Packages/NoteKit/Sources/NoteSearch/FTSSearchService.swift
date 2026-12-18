@@ -13,14 +13,15 @@ import OSLog
 /// ```
 ///
 /// - **索引什么**：标题和各个块的纯文本（`BlockContent.plainText`）。加密笔记不进索引，加密时删掉它的索引。
-///   废纸篓里的笔记留在索引里，只有在 `.trash` 范围里搜得到。
+///   废纸篓里的笔记留在索引里，只有在废纸篓里（`SearchFilter.inTrash`）搜得到。
 /// - **什么时候更新**：改笔记的同一个事务里，触发器把笔记记进待更新队列；后台低优先级任务稍等一下
 ///   （`indexingDelay`，合并连续几次保存）再分批写进索引，不占用编辑器的主线程。搜索前也会先把队列排空，
 ///   所以刚改完的内容马上搜得到。
 /// - **出问题时**：打开时索引表不在、或者和笔记对不上，就整个重建；查询或写索引时 SQLite 报索引损坏，
 ///   也整个重建再查一次。一次运行里只自动重建一次，再坏就把错误抛给调用方。
-/// - **结果**：每篇笔记最多一条，按相关程度（BM25，标题权重是正文的 5 倍）降序。正文里有命中时给正文的摘要
-///   （从第一个命中的地方截取）和命中的块；只有标题命中时给标题。
+/// - **结果**：每篇笔记最多一条，按相关程度（BM25，标题权重是正文的 5 倍）降序，一样时修改时间新的在前。
+///   正文里有命中时给正文的摘要（`SearchSnippet`，从第一个命中的地方截取）和命中的块；只有标题命中时给标题。
+///   标题里的命中不管哪种都给（`titleHighlights`）。筛选条件和 `notes(in:)` 共用 NoteStore 的 `NoteConditions`。
 public final class FTSSearchService: SearchService, Sendable {
     /// 打开笔记库时要带上的扩展：注册分词器、`fts-index` 迁移。
     public static var storeExtension: NoteStoreExtension { SearchIndexSchema.extensionValue }
@@ -50,11 +51,15 @@ public final class FTSSearchService: SearchService, Sendable {
         backgroundIndexing.cancel()
     }
 
-    public func search(_ query: SearchQuery) async throws -> [SearchHit] {
-        guard query.limit > 0, let match = FTS5QueryBuilder.buildMatchExpression(from: query.text) else { return [] }
+    public func search(_ query: SearchQuery) async throws -> SearchResults {
+        guard query.limit > 0, let match = FTS5QueryBuilder.buildMatchExpression(from: query.text) else {
+            return .empty
+        }
         let singleCharacters = SingleCharacterHits(query: query.text)
         let run = { [writer] in
-            try await writer.read { db in try Self.hits(db, query: query, match: match, singles: singleCharacters) }
+            try await writer.read { db in
+                try Self.results(db, query: query, match: match, singles: singleCharacters)
+            }
         }
         do {
             try await maintenance.catchUp()
@@ -77,24 +82,38 @@ public final class FTSSearchService: SearchService, Sendable {
 
     // MARK: 查询
 
-    private static func hits(
-        _ db: Database, query: SearchQuery, match: String, singles: SingleCharacterHits?
-    ) throws -> [SearchHit] {
-        guard let scope = scopeCondition(query.scope) else { return [] }
-        // 第一步只排序，不算高亮：常用字可能命中上千篇，高亮要重新切词，只给要返回的这几篇算
-        var sql: SQL = """
-            SELECT d.docID, d.noteID, d.blockIDs, -bm25(search_fts, 5.0, 1.0) AS score
-            FROM search_fts
-            JOIN search_docs d ON d.docID = search_fts.rowid
-            JOIN notes n ON n.id = d.noteID
-            WHERE search_fts MATCH \(match) AND NOT n.isLocked AND \(scope)
+    /// 第一步：按分数排出前 `limit` 篇，顺带数出总篇数。不算高亮：常用字可能命中上千篇，高亮要重新切词，
+    /// 只给要返回的这几篇算。返回 nil 表示筛选条件不合法，一篇都没有。
+    ///
+    /// - 筛选条件和 `notes(in:)` 共用一份（NoteStore 的 `NoteConditions`），列都写成 `notes.<列名>`。
+    /// - **执行计划固定成**：扫全文索引 → 按 rowid 查 `search_docs` → 按 id 查 `notes` 再过滤（`SearchQueryPlanTests`）。
+    ///   `CROSS JOIN` 固定先后顺序；`+d.noteID` 让 SQLite 不能把标签条件的 `notes.id IN (…)` 传到
+    ///   `search_docs.noteID` 上。CI 的 macOS 26（SQLite 3.51.0）上原来就是这样传过去，按 `noteID` 索引查 `search_docs`，
+    ///   每个命中都要把整个标签列表（几千篇）探一遍，常用字加标签条件 1 万篇要一两秒（C-14 审阅时查到）。
+    /// - 总篇数用窗口函数在同一次扫描里数，不用再查一遍。`bm25()` 不能和窗口函数写在同一层，所以先在子查询里算分数。
+    package static func rankingSQL(match: String, filter: SearchFilter, limit: Int) -> SQL? {
+        guard let condition = NoteConditions(filter).sql else { return nil }
+        return """
+            WITH matched AS (
+                SELECT d.docID, d.noteID, d.blockIDs, -bm25(search_fts, 5.0, 1.0) AS score,
+                    notes.updatedAt AS updatedAt
+                FROM search_fts
+                CROSS JOIN search_docs d ON d.docID = search_fts.rowid
+                CROSS JOIN notes ON notes.id = +d.noteID
+                WHERE search_fts MATCH \(match) AND NOT notes.isLocked AND \(condition)
+            )
+            SELECT docID, noteID, blockIDs, score, count(*) OVER () AS total FROM matched
+            ORDER BY score DESC, updatedAt DESC, docID LIMIT \(limit)
             """
-        if let kinds = query.kinds {
-            sql += " AND n.kind IN \(kinds.map(\.rawValue))"
-        }
-        sql += " ORDER BY score DESC, d.docID LIMIT \(query.limit)"
-        let ranked = try SQLRequest<Row>(literal: sql).fetchAll(db)
-        guard !ranked.isEmpty else { return [] }
+    }
+
+    private static func results(
+        _ db: Database, query: SearchQuery, match: String, singles: SingleCharacterHits?
+    ) throws -> SearchResults {
+        guard let ranking = rankingSQL(match: match, filter: query.filter, limit: query.limit) else { return .empty }
+        let ranked = try SQLRequest<Row>(literal: ranking).fetchAll(db)
+        guard let first = ranked.first else { return .empty }
+        let total: Int = first["total"]
 
         let start = String(SearchHighlightMarker.start)
         let end = String(SearchHighlightMarker.end)
@@ -129,20 +148,20 @@ public final class FTSSearchService: SearchService, Sendable {
             let title = MarkedText(marked: texts.title, singleCharacters: singles)
             let body = MarkedText(marked: texts.body, singleCharacters: singles)
             if !body.hits.isEmpty || (title.hits.isEmpty && !body.text.isEmpty) {
-                let excerpt = body.excerpt()
+                let excerpt = SearchSnippet.excerpt(of: body.text, hits: body.hits)
                 let hitBlock: BlockID? = excerpt.line.flatMap { Self.blockID(at: $0, in: blockIDs) }
                 hits.append(
                     SearchHit(
                         noteID: noteID, blockID: hitBlock, source: .body, snippet: excerpt.text,
-                        highlights: excerpt.highlights, score: score))
+                        highlights: excerpt.highlights, title: title.text, titleHighlights: title.hits, score: score))
             } else {
                 hits.append(
                     SearchHit(
                         noteID: noteID, blockID: nil, source: .title, snippet: title.text, highlights: title.hits,
-                        score: score))
+                        title: title.text, titleHighlights: title.hits, score: score))
             }
         }
-        return hits
+        return SearchResults(hits: hits, totalCount: total)
     }
 
     /// 正文第 `line` 行对应的块
@@ -150,38 +169,6 @@ public final class FTSSearchService: SearchService, Sendable {
         let size = MemoryLayout<uuid_t>.size
         guard line >= 0, (line + 1) * size <= blockIDs.count else { return nil }
         return blockIDs.withUnsafeBytes { UUID(uuid: $0.loadUnaligned(fromByteOffset: line * size, as: uuid_t.self)) }
-    }
-
-    /// 搜索范围的过滤条件，和 `GRDBNoteRepository.notes(in:)` 的范围一致（`SearchScopeTests` 逐个对照）。
-    /// 标签不合法时返回 nil：什么都搜不到。
-    private static func scopeCondition(_ scope: NoteQuery.Scope) -> SQL? {
-        switch scope {
-        case .all:
-            return "n.deletedAt IS NULL"
-        case .trash:
-            return "n.deletedAt IS NOT NULL"
-        case .pinned:
-            return "n.deletedAt IS NULL AND n.isPinned"
-        case .notebook(let root, false):
-            return "n.deletedAt IS NULL AND n.notebookID = \(root)"
-        case .notebook(let root, true):
-            return """
-                n.deletedAt IS NULL AND n.notebookID IN (
-                    WITH RECURSIVE tree(id) AS (
-                        SELECT \(root) UNION
-                        SELECT b.id FROM notebooks b JOIN tree t ON b.parentID = t.id WHERE b.deletedAt IS NULL
-                    ) SELECT id FROM tree
-                )
-                """
-        case .tag(let raw):
-            guard let tag = Tag.normalize(raw)?.precomposedStringWithCanonicalMapping else { return nil }
-            // 子标签“tag/…”在二进制排序里都落在 [tag/, tag0) 之间
-            return """
-                n.deletedAt IS NULL AND n.id IN (
-                    SELECT noteID FROM note_tags WHERE tag = \(tag) OR (tag >= \(tag + "/") AND tag < \(tag + "0"))
-                )
-                """
-        }
     }
 }
 
