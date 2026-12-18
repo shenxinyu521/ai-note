@@ -27,6 +27,9 @@ public final class BlockTextLayoutFragment: NSTextLayoutFragment {
     public let trailingDecoration: BlockDecoration?
     private let font: NSFont
     private let trailingFont: NSFont
+    /// 末尾空段落的文字起点比这一段第一行的文字起点往右多少。TextKit 2 排那一行时用的是光标处的打字属性，
+    /// 光标不在文末时那一行的起点不对，所以末尾的装饰按这个偏移定位，不按那一行。
+    private let trailingIndentOffset: CGFloat
 
     /// 列表圆点、序号、勾选框所在的留白宽度（文字起点往左），也是勾选框的点击范围。
     static let gutterWidth: CGFloat = EditorMetrics.listIndent
@@ -43,12 +46,14 @@ public final class BlockTextLayoutFragment: NSTextLayoutFragment {
         decoration: BlockDecoration?,
         font: NSFont = EditorStylePaletteFonts.body,
         trailingDecoration: BlockDecoration? = nil,
-        trailingFont: NSFont = EditorStylePaletteFonts.body
+        trailingFont: NSFont = EditorStylePaletteFonts.body,
+        trailingIndentOffset: CGFloat = 0
     ) {
         self.decoration = decoration
         self.trailingDecoration = trailingDecoration
         self.font = font
         self.trailingFont = trailingFont
+        self.trailingIndentOffset = trailingIndentOffset
         super.init(textElement: textElement, range: rangeInElement)
     }
 
@@ -74,6 +79,14 @@ public final class BlockTextLayoutFragment: NSTextLayoutFragment {
             textStartX: bounds.minX + line.glyphOrigin.x, baselineY: bounds.minY + line.glyphOrigin.y, box: bounds)
     }
 
+    /// 末尾空段落那一行：纵向按那一行，横向按第一行的文字起点加上缩进差。
+    private var trailingLineMetrics: LineMetrics? {
+        guard let index = trailingLineIndex, let line = metrics(ofLineAt: index), let first = metrics(ofLineAt: 0)
+        else { return nil }
+        return LineMetrics(
+            textStartX: first.textStartX + trailingIndentOffset, baselineY: line.baselineY, box: line.box)
+    }
+
     /// 装饰画在哪一行：段落自己的画在第一行；末尾空段落的画在最后一行（那一行没有字）。
     private var trailingLineIndex: Int? {
         guard trailingDecoration != nil, let last = textLineFragments.last, last.characterRange.length == 0 else {
@@ -84,9 +97,8 @@ public final class BlockTextLayoutFragment: NSTextLayoutFragment {
 
     /// 装饰的范围（片段坐标）。测试用它确认装饰在文字左边、和第一行文字垂直居中。
     public func markerRect(trailing: Bool = false) -> CGRect? {
-        let lineIndex = trailing ? trailingLineIndex : 0
-        guard let lineIndex, let decoration = trailing ? trailingDecoration : decoration,
-            let line = metrics(ofLineAt: lineIndex)
+        guard let decoration = trailing ? trailingDecoration : decoration,
+            let line = trailing ? trailingLineMetrics : metrics(ofLineAt: 0)
         else { return nil }
         return markerRect(for: decoration, line: line, font: trailing ? trailingFont : font)
     }
@@ -135,9 +147,8 @@ public final class BlockTextLayoutFragment: NSTextLayoutFragment {
 
     /// 待办勾选框在 TextContainer 坐标系里的点击范围：文字左边的整块留白、第一行的高度。不是待办返回 `nil`。
     public func checkboxHitRect(inContainer containerOrigin: CGPoint = .zero, trailing: Bool = false) -> CGRect? {
-        let lineIndex = trailing ? trailingLineIndex : 0
-        guard case .todo = trailing ? trailingDecoration : decoration, let lineIndex,
-            let line = metrics(ofLineAt: lineIndex)
+        guard case .todo = trailing ? trailingDecoration : decoration,
+            let line = trailing ? trailingLineMetrics : metrics(ofLineAt: 0)
         else { return nil }
         let frame = layoutFragmentFrame
         return CGRect(
@@ -152,7 +163,9 @@ public final class BlockTextLayoutFragment: NSTextLayoutFragment {
         var bounds = super.renderingSurfaceBounds
         if decoration != nil || trailingDecoration != nil {
             let gutter = Self.gutterWidth + EditorMetrics.listIndent * CGFloat(EditorMetrics.maxIndentLevel) + 2
-            bounds = bounds.union(CGRect(x: -gutter, y: 0, width: gutter, height: layoutFragmentFrame.height))
+            // 末尾空段落比这一段缩进得深时，它的装饰在这一段文字起点的右边
+            let width = gutter + max(0, trailingIndentOffset)
+            bounds = bounds.union(CGRect(x: -gutter, y: 0, width: width, height: layoutFragmentFrame.height))
         }
         if decoration == .divider {
             bounds = bounds.union(CGRect(x: 0, y: 0, width: textWidth, height: layoutFragmentFrame.height))
@@ -171,7 +184,7 @@ public final class BlockTextLayoutFragment: NSTextLayoutFragment {
         if let decoration, let line = metrics(ofLineAt: 0) {
             draw(decoration, line: line, font: font, origin: renderingOrigin, in: context)
         }
-        if let trailingDecoration, let index = trailingLineIndex, let line = metrics(ofLineAt: index) {
+        if let trailingDecoration, let line = trailingLineMetrics {
             draw(trailingDecoration, line: line, font: trailingFont, origin: renderingOrigin, in: context)
         }
     }
@@ -299,7 +312,9 @@ public enum EditorStylePaletteFonts {
 @MainActor
 public final class NoteEditorLayoutManagerDelegate: NSObject, NSTextLayoutManagerDelegate {
     /// 文档末尾空段落（空文档，或最后一个换行之后）的块样式与序号。
-    public var trailingEmptyBlockProvider: (@MainActor () -> (kind: EditorBlockKind, listNumber: Int))?
+    /// `textIndent` 是这个空段落文字起点的缩进（段落样式的 `firstLineHeadIndent`）。
+    public var trailingEmptyBlockProvider:
+        (@MainActor () -> (kind: EditorBlockKind, listNumber: Int, textIndent: CGFloat))?
 
     public nonisolated func textLayoutManager(
         _ textLayoutManager: NSTextLayoutManager,
@@ -316,6 +331,7 @@ public final class NoteEditorLayoutManagerDelegate: NSObject, NSTextLayoutManage
         var font = EditorStylePaletteFonts.body
         var trailingDecoration: BlockDecoration?
         var trailingFont = EditorStylePaletteFonts.body
+        var trailingIndentOffset: CGFloat = 0
 
         if attrString.length > 0 {
             let attrs = attrString.attributes(at: 0, effectiveRange: nil)
@@ -334,6 +350,8 @@ public final class NoteEditorLayoutManagerDelegate: NSObject, NSTextLayoutManage
                 trailingDecoration = Self.decoration(
                     for: trailing.kind, listNumber: trailing.listNumber, calloutIcon: "💡")
                 trailingFont = EditorStylePaletteFonts.font(for: trailing.kind)
+                let style = attrs[.paragraphStyle] as? NSParagraphStyle
+                trailingIndentOffset = trailing.textIndent - (style?.firstLineHeadIndent ?? 0)
             }
         } else if let trailing {
             decoration = Self.decoration(for: trailing.kind, listNumber: trailing.listNumber, calloutIcon: "💡")
@@ -346,7 +364,8 @@ public final class NoteEditorLayoutManagerDelegate: NSObject, NSTextLayoutManage
             decoration: decoration,
             font: font,
             trailingDecoration: trailingDecoration,
-            trailingFont: trailingFont
+            trailingFont: trailingFont,
+            trailingIndentOffset: trailingIndentOffset
         )
     }
 

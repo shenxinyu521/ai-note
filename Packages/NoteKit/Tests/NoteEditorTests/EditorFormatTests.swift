@@ -167,7 +167,7 @@ struct EditorFormatTests {
         #expect(reopened.map(\.parentID) == expected.map(\.parentID))
     }
 
-    @Test("中文斜体加倾斜，英文用真斜体")
+    @Test("中文斜体加倾斜，英文用真斜体，取消斜体后不倾斜")
     func italicCJKGetsObliqueness() throws {
         let noteID = UUID()
         let (_, textView) = makeEditor()
@@ -175,15 +175,106 @@ struct EditorFormatTests {
             blocks: blocks([.paragraph(RichText(runs: [TextRun("中文abc", marks: [.italic])]))], noteID: noteID),
             noteID: noteID)
         let storage = try #require(textView.textStorage)
-        #expect(storage.attribute(.obliqueness, at: 0, effectiveRange: nil) as? CGFloat == NoteFont.italicObliqueness)
-        #expect(storage.attribute(.obliqueness, at: 2, effectiveRange: nil) == nil)
+        // TextKit 2 不认 `.obliqueness`，倾斜要在实际画中文的那个字体的矩阵里
+        #expect(drawingSkew(of: storage, at: 0) == NoteFont.italicObliqueness)
+        #expect(drawingSkew(of: storage, at: 2) == 0, "英文是 SF Pro 的真斜体，不再错切")
         let latin = try #require(storage.attribute(.font, at: 2, effectiveRange: nil) as? NSFont)
         #expect(latin.fontDescriptor.symbolicTraits.contains(.italic))
 
-        // 接着打中文：上屏后也加倾斜
+        // 接着打中文：沿用斜体字体，也倾斜
         textView.setSelectedRange(NSRange(location: storage.length, length: 0))
         type("再打", into: textView)
-        #expect(storage.attribute(.obliqueness, at: storage.length - 1, effectiveRange: nil) as? CGFloat == 0.2)
+        #expect(drawingSkew(of: storage, at: storage.length - 1) == NoteFont.italicObliqueness)
+
+        // 不是斜体的中文不倾斜
+        textView.setSelectedRange(NSRange(location: 0, length: storage.length))
+        textView.perform(.italic)
+        #expect(drawingSkew(of: storage, at: 0) == 0)
+    }
+
+    /// 画第 `index` 个字时 Core Text 实际用的字体（回退之后）的横向错切：按这一个字排一行，看排出来的字体
+    private func drawingSkew(of storage: NSTextStorage, at index: Int) -> CGFloat {
+        let line = CTLineCreateWithAttributedString(
+            storage.attributedSubstring(from: NSRange(location: index, length: 1)) as CFAttributedString)
+        guard let run = (CTLineGetGlyphRuns(line) as? [CTRun])?.first,
+            let font = (CTRunGetAttributes(run) as? [CFString: Any])?[kCTFontAttributeName]
+        else { return .nan }
+        return CTFontGetMatrix(font as! CTFont).c
+    }
+
+    @Test("菜单栏的撤销、重做（⌘Z / ⇧⌘Z）沿响应链走到正文自己的撤销记录")
+    func menuUndoRedoReachEditor() throws {
+        let noteID = UUID()
+        let (_, textView) = makeEditor()
+        textView.load(blocks: blocks([.paragraph("正文")], noteID: noteID), noteID: noteID)
+        let undoItem = NSMenuItem(title: "撤销", action: NSSelectorFromString("undo:"), keyEquivalent: "z")
+        let redoItem = NSMenuItem(title: "重做", action: NSSelectorFromString("redo:"), keyEquivalent: "Z")
+        #expect(!textView.validateUserInterfaceItem(undoItem), "没有改动时撤销是灰的")
+
+        textView.setSelectedRange(NSRange(location: 0, length: 2))
+        textView.perform(.bold)
+        #expect(textView.validateUserInterfaceItem(undoItem))
+        // 菜单项按响应链找接收者：从正文开始，正文自己接住
+        #expect(textView.tryToPerform(NSSelectorFromString("undo:"), with: undoItem))
+        #expect(saved(textView).map(\.content) == [.paragraph("正文")])
+        #expect(textView.validateUserInterfaceItem(redoItem))
+        #expect(textView.tryToPerform(NSSelectorFromString("redo:"), with: redoItem))
+        #expect(
+            saved(textView).map(\.content) == [.paragraph(RichText(runs: [TextRun("正文", marks: [.bold])]))])
+    }
+
+    /// 文末空段落的装饰记在最后一段的片段上。实机发现：在文末打 `- `，删掉的是后面那一段，最后一段的字没变，
+    /// 片段没重新生成，空列表项就没有圆点（要打了字才出来）。
+    @Test("文末的空列表项、空待办也画出圆点和圆圈", arguments: ["markdown", "bulletList", "numberedList", "todo"])
+    func trailingEmptyListItemShowsMarker(way: String) throws {
+        let noteID = UUID()
+        let (_, textView) = makeEditor()
+        textView.load(blocks: blocks([.paragraph("上一段")], noteID: noteID), noteID: noteID)
+        textView.setSelectedRange(NSRange(location: 3, length: 0))
+        textView.insertNewline(nil)
+        endEvent()
+        _ = layoutFragments(of: textView)
+        switch way {
+        case "markdown":
+            type("-", into: textView)
+            endEvent()
+            _ = layoutFragments(of: textView)
+            type(" ", into: textView)
+        case "bulletList": textView.perform(.bulletList)
+        case "numberedList": textView.perform(.numberedList)
+        default: textView.perform(.todo)
+        }
+        endEvent()
+        #expect(textView.string == "上一段\n")
+        let last = try #require(layoutFragments(of: textView).last)
+        #expect(last.trailingDecoration != nil, "\(way)：末尾空块的装饰没跟上")
+        let marker = try #require(last.markerRect(trailing: true))
+        let firstLine = try #require(last.textLineFragments.first)
+        #expect(marker.minY > firstLine.typographicBounds.maxY - 1, "装饰画在第二行（空的那一行）")
+    }
+
+    /// TextKit 2 排文末空行时按光标处的打字属性，光标不在文末（比如刚打开笔记）时那一行的起点是错的，
+    /// 实机看到文末空列表项的圆点跑到正文左边线外面。
+    @Test("光标不在文末时，文末空列表项的圆点也和上面的列表项对齐", arguments: [0, 1])
+    func trailingMarkerAlignsWhenCaretElsewhere(level: Int) throws {
+        let noteID = UUID()
+        // 顶格：上一段是正文（实机出问题的情况）；缩进一级：上一段是列表项
+        var content = blocks(
+            [.bulletItem("一"), level == 0 ? .paragraph("正文") : .bulletItem("二"), .bulletItem("")], noteID: noteID)
+        if level == 1 { content[2].parentID = content[1].id }
+        let (_, textView) = makeEditor()
+        textView.load(blocks: content, noteID: noteID)
+        textView.setSelectedRange(NSRange(location: 0, length: 0))
+        #expect(textView.string == "一\n\(level == 0 ? "正文" : "二")\n")
+        let fragments = layoutFragments(of: textView)
+        let first = try #require(fragments.first)
+        let last = try #require(fragments.last)
+        let firstMarker = try #require(first.markerRect())
+        let trailingMarker = try #require(last.markerRect(trailing: true))
+        let firstX = first.layoutFragmentFrame.minX + firstMarker.minX
+        let trailingX = last.layoutFragmentFrame.minX + trailingMarker.minX
+        #expect(abs(trailingX - (firstX + EditorMetrics.listIndent * CGFloat(level))) < 0.5)
+        #expect(saved(textView).last?.parentID == (level == 1 ? content[1].id : nil))
     }
 
     // MARK: Markdown 快捷输入

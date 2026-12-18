@@ -89,6 +89,31 @@ public final class BlockTextView: NSTextView {
         editorUndoManager
     }
 
+    /// 菜单栏的“撤销”“重做”（⌘Z / ⇧⌘Z）沿响应链找 `undo:`、`redo:`。没人接的话会落到窗口自己的撤销管理器，
+    /// 那里没有正文的记录（正文用自己的 `editorUndoManager`），菜单项一直是灰的。正文有焦点时由这里接住。
+    @objc public func undo(_ sender: Any?) {
+        guard !hasMarkedText() else { return }
+        editorUndoManager.undo()
+    }
+
+    @objc public func redo(_ sender: Any?) {
+        guard !hasMarkedText() else { return }
+        editorUndoManager.redo()
+    }
+
+    public override func validateUserInterfaceItem(_ item: any NSValidatedUserInterfaceItem) -> Bool {
+        switch item.action {
+        case #selector(undo(_:)):
+            (item as? NSMenuItem)?.title = editorUndoManager.undoMenuItemTitle
+            return !hasMarkedText() && editorUndoManager.canUndo
+        case #selector(redo(_:)):
+            (item as? NSMenuItem)?.title = editorUndoManager.redoMenuItemTitle
+            return !hasMarkedText() && editorUndoManager.canRedo
+        default:
+            return super.validateUserInterfaceItem(item)
+        }
+    }
+
     public static func makeTextKit2View(
         frame: CGRect = CGRect(x: 0, y: 0, width: 720, height: 600),
         palette: EditorStylePalette = .shared
@@ -127,13 +152,17 @@ public final class BlockTextView: NSTextView {
 
         layoutManager.delegate = layoutManagerDelegate
         layoutManagerDelegate.trailingEmptyBlockProvider = { [weak self] in
-            guard let self else { return (.paragraph, 1) }
+            guard let self else { return (.paragraph, 1, 0) }
             if let trailing = self.trailingEmptyBlock {
-                return (trailing.kind, trailing.listNumber)
+                let style =
+                    self.palette.baseAttributes(for: trailing.kind, level: trailing.displayLevel)[.paragraphStyle]
+                    as? NSParagraphStyle
+                return (trailing.kind, trailing.listNumber, style?.firstLineHeadIndent ?? 0)
             }
             let kind = EditorBlockKind.decode(self.typingAttributes[.noteBlockKind] as? String)
             let number = (self.typingAttributes[.noteListNumber] as? Int) ?? 1
-            return (kind, number)
+            let style = self.typingAttributes[.paragraphStyle] as? NSParagraphStyle
+            return (kind, number, style?.firstLineHeadIndent ?? 0)
         }
         NotificationCenter.default.addObserver(
             self, selector: #selector(scrollerStyleDidChange),
@@ -207,13 +236,20 @@ public final class BlockTextView: NSTextView {
             if headerView.frame != frame { headerView.frame = frame }
             top += height
         }
-        if headerTopInset != top {
+        let originChanged = headerTopInset != top
+        if originChanged {
             headerTopInset = top
             invalidateTextContainerOrigin()
         }
         // 上下留白一样多（NSTextView 只有一个上下留白）；正文的起点另外往下挪到头部下面（`textContainerOrigin`）
         let inset = NSSize(width: max(0, leading - padding), height: (top + column.verticalPadding) / 2)
         if textContainerInset != inset { textContainerInset = inset }
+        if originChanged {
+            // 头部高度常常在正文排好以后才报上来（SwiftUI 异步排版）。原点变了 TextKit 2 不一定重排看得见的部分，
+            // 已经排好的片段会留在旧位置、和头部叠在一起（实机偶发），这里主动重排一次
+            textLayoutManager?.textViewportLayoutController.layoutViewport()
+            needsDisplay = true
+        }
     }
 
     /// 正文离文本视图顶上多远：头部高度加上下留白
@@ -452,7 +488,6 @@ public final class BlockTextView: NSTextView {
         if paragraphsChanged {
             normalizeDocumentStructure()
         }
-        refreshItalicObliquenessAroundSelection()
         scheduleOrEmitConfirmedChange()
     }
 
@@ -813,6 +848,8 @@ public final class BlockTextView: NSTextView {
     /// 把一段（内容是 `---` 或空的）变成分隔线，后面新起一段空的正文，光标放过去。块 ID 留给分隔线。
     func convertToDivider(_ info: ParagraphInfo) {
         guard let storage = textStorage else { return }
+        // 刚打的 --- 要被换掉：先让输入法丢掉它记着的这几个字，不然有的输入法（微信输入法）换完以后会把最后一个 - 再补进来
+        inputContext?.discardMarkedText()
         var dividerAttrs = palette.baseAttributes(for: .divider)
         dividerAttrs[.noteBlockID] = info.blockID.uuidString
         let newParagraphID = UUID()
@@ -1266,7 +1303,6 @@ public final class BlockTextView: NSTextView {
             text.setAttributes(
                 styledAttributes(from: attrs, kind: kind, blockID: blockID, level: level), range: subRange)
         }
-        NoteEditorDocumentMapper.applyItalicObliqueness(in: text, range: range)
     }
 
     /// 将块级样式属性应用到指定段落范围，同时保留段落内的行内标记（如粗体、斜体、链接）。
@@ -1399,8 +1435,9 @@ public final class BlockTextView: NSTextView {
         let endsWithEmptyParagraph = nsString.length == 0 || nsString.character(at: nsString.length - 1) == 0x0A
         if endsWithEmptyParagraph, var trailing = trailingEmptyBlock, trailing.kind.isListLike {
             let item = walker.next(index: index, kind: trailing.kind, requestedLevel: trailing.level)
-            if trailing.listNumber != item.number {
+            if trailing.listNumber != item.number || trailing.displayLevel != item.level {
                 trailing.listNumber = item.number
+                trailing.displayLevel = item.level
                 trailingEmptyBlock = trailing
                 trailingChanged = true
             }
@@ -1446,26 +1483,21 @@ public final class BlockTextView: NSTextView {
         }
     }
 
-    /// 光标所在段落里有斜体时，重新给中文加倾斜（打字、输入法上屏之后）。不进撤销栈：倾斜完全由斜体标记决定。
-    private func refreshItalicObliquenessAroundSelection() {
+    /// 末尾空段落的装饰（列表圆点、勾选框、序号）记在最后一段的片段上（`trailingDecoration`），片段生成时定下来。
+    /// 光 `invalidateLayout` 只会重排、不会重新生成片段；末尾空块换了类型而最后一段的字没变时（比如在文末打 `- `，
+    /// 删掉的是后面那一段），片段还是旧的，空列表项就没有圆点。这里报一次“最后一个字的属性改了”，
+    /// 让 TextKit 2 重新生成最后一段的片段。不改任何内容，也不记撤销。
+    private func regenerateLastParagraphFragment() {
         guard let storage = textStorage, storage.length > 0 else { return }
-        let info = paragraphInfo(atUTF16Location: selectedRange().location)
-        guard info.fullRange.length > 0 else { return }
-        var needsUpdate = false
-        storage.enumerateAttributes(in: info.fullRange) { attrs, _, stop in
-            if attrs[.noteItalic] != nil || attrs[.obliqueness] != nil {
-                needsUpdate = true
-                stop.pointee = true
-            }
-        }
-        guard needsUpdate else { return }
+        let wasProgrammatic = isProgrammaticMutation
         isProgrammaticMutation = true
         editorUndoManager.disableUndoRegistration()
         blockContentStorage.performEditingTransaction {
-            NoteEditorDocumentMapper.applyItalicObliqueness(in: storage, range: info.fullRange)
+            storage.edited(
+                .editedAttributes, range: NSRange(location: storage.length - 1, length: 1), changeInLength: 0)
         }
         editorUndoManager.enableUndoRegistration()
-        isProgrammaticMutation = false
+        isProgrammaticMutation = wasProgrammatic
     }
 
     func invalidateParagraphLayout(aroundUTF16Location utf16Location: Int) {
@@ -1475,6 +1507,9 @@ public final class BlockTextView: NSTextView {
         let clamped = min(max(utf16Location, 0), length)
         // 末尾空段落排在最后一段的片段里，往前挪一个字符才能碰到那个片段
         let probe = clamped == length && length > 0 ? length - 1 : clamped
+        if clamped == length, length > 0 {
+            regenerateLastParagraphFragment()
+        }
         if let start = blockContentStorage.location(docStart, offsetBy: probe) {
             let end = blockContentStorage.location(start, offsetBy: 1) ?? docEnd
             if let range = NSTextRange(location: start, end: end) {

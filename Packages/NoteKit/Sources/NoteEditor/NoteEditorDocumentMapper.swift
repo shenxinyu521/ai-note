@@ -30,12 +30,15 @@ public struct TrailingEmptyBlockState: Equatable, Sendable {
     public var listNumber: Int
     /// 列表缩进级别（0 是顶格）
     public var level: Int
+    /// 实际的缩进级别（`ListStructureWalker` 按前面的列表算出来的，可能比 `level` 浅），画装饰时按它定位
+    public var displayLevel: Int
 
     public init(id: BlockID, kind: EditorBlockKind, listNumber: Int = 1, level: Int = 0) {
         self.id = id
         self.kind = kind
         self.listNumber = listNumber
         self.level = kind.isListLike ? level : 0
+        self.displayLevel = self.level
     }
 }
 
@@ -236,7 +239,6 @@ public enum NoteEditorDocumentMapper {
             }
         }
 
-        applyItalicObliqueness(in: output, range: NSRange(location: 0, length: output.length))
         output.endEditing()
         return MappedEditorDocument(
             attributedString: output,
@@ -332,60 +334,6 @@ public enum NoteEditorDocumentMapper {
             output.append(NSAttributedString(string: run.text, attributes: attrs))
         }
     }
-
-    /// 斜体里的中日韩文字加倾斜（苹方没有斜体，docs/04 第 3.4 节），别的文字去掉倾斜（英文用 SF Pro 的真斜体）。
-    /// 范围里既没有斜体也没有倾斜时什么都不改，打字时每次只查当前段落。
-    public static func applyItalicObliqueness(in text: NSMutableAttributedString, range: NSRange) {
-        let range = NSIntersectionRange(range, NSRange(location: 0, length: text.length))
-        guard range.length > 0 else { return }
-        var touched = false
-        text.enumerateAttributes(in: range) { attrs, _, stop in
-            if attrs[.noteItalic] != nil || attrs[.obliqueness] != nil {
-                touched = true
-                stop.pointee = true
-            }
-        }
-        guard touched else { return }
-
-        text.removeAttribute(.obliqueness, range: range)
-        let string = text.string as NSString
-        text.enumerateAttribute(.noteItalic, in: range) { value, italicRange, _ in
-            guard (value as? Bool) == true else { return }
-            var cursor = italicRange.location
-            let end = NSMaxRange(italicRange)
-            while cursor < end {
-                let found = string.rangeOfCharacter(
-                    from: cjkCharacters, range: NSRange(location: cursor, length: end - cursor))
-                guard found.location != NSNotFound else { break }
-                var runEnd = NSMaxRange(found)
-                while runEnd < end {
-                    let next = string.rangeOfCharacter(
-                        from: cjkCharacters, options: .anchored, range: NSRange(location: runEnd, length: end - runEnd))
-                    guard next.location != NSNotFound else { break }
-                    runEnd = NSMaxRange(next)
-                }
-                text.addAttribute(
-                    .obliqueness, value: NoteFont.italicObliqueness,
-                    range: NSRange(location: found.location, length: runEnd - found.location))
-                cursor = runEnd
-            }
-        }
-    }
-
-    /// 中日韩文字和全角标点（苹方、冬青黑体这类没有斜体的字体显示的字）
-    private static let cjkCharacters: CharacterSet = {
-        var set = CharacterSet()
-        let ranges: [ClosedRange<UInt32>] = [
-            0x2E80...0x2FDF, 0x3000...0x33FF, 0x3400...0x4DBF, 0x4E00...0x9FFF, 0xAC00...0xD7AF, 0xF900...0xFAFF,
-            0xFE30...0xFE4F, 0xFF00...0xFFEF, 0x20000...0x2FA1F,
-        ]
-        for range in ranges {
-            if let lower = Unicode.Scalar(range.lowerBound), let upper = Unicode.Scalar(range.upperBound) {
-                set.insert(charactersIn: lower...upper)
-            }
-        }
-        return set
-    }()
 
     private static func extractRawDescriptors(
         from attributedString: NSAttributedString,

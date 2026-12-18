@@ -140,11 +140,11 @@ extension NoteFont {
         }
     }
 
-    /// 斜体里中文的倾斜（`.obliqueness`）。苹方没有斜体，系统不会自动倾斜；英文用 SF Pro 的真斜体，不再加。
+    /// 斜体里中文的倾斜（字体矩阵的横向错切）。苹方没有斜体，系统不会自动倾斜；英文用 SF Pro 的真斜体，不再加。
     public static let italicObliqueness: CGFloat = 0.2
 
     /// 编辑器里的粗体、斜体：在块本来的字体（正文、标题、代码）上改。
-    /// 粗体用中粗；本来就是中粗的标题再加一级到粗体。斜体用系统字体的真斜体，中文另加 `italicObliqueness`。
+    /// 粗体用中粗；本来就是中粗的标题再加一级到粗体。斜体用系统字体的真斜体，中文落到倾斜 `italicObliqueness` 的回退字体。
     public static func editorInline(_ base: NSFont, bold: Bool, italic: Bool) -> NSFont {
         var font = base
         if bold {
@@ -153,10 +153,32 @@ extension NoteFont {
             font = Self.systemFont(like: base, weight: weight)
         }
         if italic {
+            let upright = font
             let traits = font.fontDescriptor.symbolicTraits.union(.italic)
             font = NSFont(descriptor: font.fontDescriptor.withSymbolicTraits(traits), size: font.pointSize) ?? font
+            font = withObliqueCJKFallback(font, upright: upright)
         }
         return font
+    }
+
+    /// 给斜体字体配上倾斜的中日韩回退字体：英文走 SF Pro 的真斜体，中文落到回退字体（苹方等）时按
+    /// `italicObliqueness` 倾斜。TextKit 2 不认 `.obliqueness` 属性，只能把倾斜放进字体的矩阵里。
+    /// 回退字体由系统按文字挑（`CTFontCreateForString`），不写死字体名。
+    private static func withObliqueCJKFallback(_ font: NSFont, upright: NSFont) -> NSFont {
+        var skew = CGAffineTransform(a: 1, b: 0, c: italicObliqueness, d: 1, tx: 0, ty: 0)
+        var cascade: [NSFontDescriptor] = []
+        var seen: Set<String> = []
+        for sample in ["中", "あ", "한"] {
+            let fallback = CTFontCreateForString(
+                upright as CTFont, sample as CFString, CFRange(location: 0, length: (sample as NSString).length))
+            let name = CTFontCopyPostScriptName(fallback) as String
+            guard name != upright.fontName, seen.insert(name).inserted else { continue }
+            let skewed = CTFontCreateCopyWithAttributes(fallback, upright.pointSize, &skew, nil)
+            cascade.append(CTFontCopyFontDescriptor(skewed) as NSFontDescriptor)
+        }
+        guard !cascade.isEmpty else { return font }
+        let descriptor = font.fontDescriptor.addingAttributes([.cascadeList: cascade])
+        return NSFont(descriptor: descriptor, size: font.pointSize) ?? font
     }
 
     /// 笔记链接：中等粗细（docs/04 第 5.1 节）。本来就比中等粗的（标题、粗体）不变。

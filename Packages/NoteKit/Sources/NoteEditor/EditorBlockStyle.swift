@@ -309,7 +309,6 @@ public final class EditorStylePalette {
         attrs[.underlineStyle] = nil
         attrs[.link] = nil
         attrs[.noteRoundedBackground] = nil
-        attrs[.obliqueness] = nil
         if case .todo(checked: true) = kind {
             // 勾上的待办自带删除线
         } else {
@@ -361,12 +360,28 @@ public final class EditorStylePalette {
         attrs[.font] = font
     }
 
-    /// 行内标记对应的字体：行内代码用等宽字体，粗体是中粗，斜体用系统斜体（中文的倾斜另外加，见
-    /// `NoteEditorDocumentMapper.applyItalicObliqueness`）。
+    /// 行内标记对应的字体：行内代码用等宽字体，粗体是中粗，斜体用系统斜体，中文落到倾斜的回退字体（见
+    /// `NoteFont.editorInline`）。
     public func inlineFont(base: NSFont, marks: Set<Mark>) -> NSFont {
         if marks.contains(.code) { return codeFont }
-        return NoteFont.editorInline(base, bold: marks.contains(.bold), italic: marks.contains(.italic))
+        let bold = marks.contains(.bold)
+        let italic = marks.contains(.italic)
+        guard bold || italic else { return base }
+        // 斜体要按文字挑回退字体，结果缓存起来，长文档里每段都有斜体时不用每次重算
+        let key = InlineFontKey(base: base, bold: bold, italic: italic)
+        if let cached = inlineFontCache[key] { return cached }
+        let font = NoteFont.editorInline(base, bold: bold, italic: italic)
+        inlineFontCache[key] = font
+        return font
     }
+
+    private struct InlineFontKey: Hashable {
+        let base: NSFont
+        let bold: Bool
+        let italic: Bool
+    }
+
+    private var inlineFontCache: [InlineFontKey: NSFont] = [:]
 
     /// 一段文字带着的行内标记：只看标记属性（见 `noteBold` 上面的说明）。
     public static func marks(from attrs: [NSAttributedString.Key: Any]) -> Set<Mark> {

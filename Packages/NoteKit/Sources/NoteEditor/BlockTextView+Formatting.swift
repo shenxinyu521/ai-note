@@ -269,8 +269,6 @@ extension BlockTextView {
                 replacement.setAttributes(newAttrs, range: subRange)
             }
         }
-        NoteEditorDocumentMapper.applyItalicObliqueness(
-            in: replacement, range: NSRange(location: 0, length: replacement.length))
         replaceStorageRangeWithUndo(
             range: union,
             replacement: replacement,
@@ -410,7 +408,6 @@ extension BlockTextView {
                 cursor = pieceEnd
             }
         }
-        NoteEditorDocumentMapper.applyItalicObliqueness(in: result, range: NSRange(location: 0, length: result.length))
         return result
     }
 }
