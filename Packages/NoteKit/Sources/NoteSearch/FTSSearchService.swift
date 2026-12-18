@@ -82,27 +82,35 @@ public final class FTSSearchService: SearchService, Sendable {
 
     // MARK: 查询
 
+    /// 第一步：按分数排出前 `limit` 篇，顺带数出总篇数。不算高亮：常用字可能命中上千篇，高亮要重新切词，
+    /// 只给要返回的这几篇算。返回 nil 表示筛选条件不合法，一篇都没有。
+    ///
+    /// - 筛选条件和 `notes(in:)` 共用一份（NoteStore 的 `NoteConditions`），列都写成 `notes.<列名>`。
+    /// - **连接顺序用 `CROSS JOIN` 固定**：先从全文索引取命中的文档，再查 `search_docs`、`notes` 过滤。
+    ///   不固定时，有的 SQLite 版本（CI 的 macOS 26）会从标签、笔记本条件的 `IN` 列表出发，按笔记 id 查 `notes`，
+    ///   再对每篇笔记单独跑一次全文匹配，常用字加标签条件时 1 万篇要一两秒（C-14 审阅时查到，`SearchQueryPlanTests`）。
+    /// - 总篇数用窗口函数在同一次扫描里数，不用再查一遍。`bm25()` 不能和窗口函数写在同一层，所以先在子查询里算分数。
+    package static func rankingSQL(match: String, filter: SearchFilter, limit: Int) -> SQL? {
+        guard let condition = NoteConditions(filter).sql else { return nil }
+        return """
+            WITH matched AS (
+                SELECT d.docID, d.noteID, d.blockIDs, -bm25(search_fts, 5.0, 1.0) AS score,
+                    notes.updatedAt AS updatedAt
+                FROM search_fts
+                CROSS JOIN search_docs d ON d.docID = search_fts.rowid
+                CROSS JOIN notes ON notes.id = d.noteID
+                WHERE search_fts MATCH \(match) AND NOT notes.isLocked AND \(condition)
+            )
+            SELECT docID, noteID, blockIDs, score, count(*) OVER () AS total FROM matched
+            ORDER BY score DESC, updatedAt DESC, docID LIMIT \(limit)
+            """
+    }
+
     private static func results(
         _ db: Database, query: SearchQuery, match: String, singles: SingleCharacterHits?
     ) throws -> SearchResults {
-        // 筛选条件和 notes(in:) 共用一份（NoteStore 的 NoteConditions），列都写成 notes.<列名>
-        guard let condition = NoteConditions(query.filter).sql else { return .empty }
-        // 第一步只排序，不算高亮：常用字可能命中上千篇，高亮要重新切词，只给要返回的这几篇算。
-        // 总篇数用窗口函数在同一次扫描里数，不用再查一遍。bm25() 不能和窗口函数写在同一层，所以先在子查询里算分数
-        let ranked = try SQLRequest<Row>(
-            literal: """
-                WITH matched AS (
-                    SELECT d.docID, d.noteID, d.blockIDs, -bm25(search_fts, 5.0, 1.0) AS score,
-                        notes.updatedAt AS updatedAt
-                    FROM search_fts
-                    JOIN search_docs d ON d.docID = search_fts.rowid
-                    JOIN notes ON notes.id = d.noteID
-                    WHERE search_fts MATCH \(match) AND NOT notes.isLocked AND \(condition)
-                )
-                SELECT docID, noteID, blockIDs, score, count(*) OVER () AS total FROM matched
-                ORDER BY score DESC, updatedAt DESC, docID LIMIT \(query.limit)
-                """
-        ).fetchAll(db)
+        guard let ranking = rankingSQL(match: match, filter: query.filter, limit: query.limit) else { return .empty }
+        let ranked = try SQLRequest<Row>(literal: ranking).fetchAll(db)
         guard let first = ranked.first else { return .empty }
         let total: Int = first["total"]
 
