@@ -76,6 +76,8 @@ struct NoteDetailView: View {
         .onChange(of: model.editorCommand) { _, request in
             if let request { perform(request.command) }
         }
+        // ⌘F：焦点在侧栏、列表时系统的“查找…”找不到对象，这里接住（docs/04 第 7.2 节）
+        .background(FindKeyMonitor { perform(.find) })
     }
 
     // MARK: 工具栏
@@ -124,16 +126,15 @@ struct NoteDetailView: View {
         }
     }
 
+    /// 和菜单栏的“格式”菜单一样（快捷键只挂在菜单栏上，这里不重复注册）
     @ViewBuilder
     private var formatMenuItems: some View {
-        Button("正文") { editorController.setCurrentParagraphKind(.paragraph) }
-        Button("标题 1") { editorController.setCurrentParagraphKind(.heading(level: 1)) }
-        Button("标题 2") { editorController.setCurrentParagraphKind(.heading(level: 2)) }
-        Button("标题 3") { editorController.setCurrentParagraphKind(.heading(level: 3)) }
-        Divider()
-        Button("无序列表") { editorController.setCurrentParagraphKind(.bulletItem) }
-        Button("有序列表") { editorController.setCurrentParagraphKind(.numberedItem) }
-        Button("待办") { editorController.setCurrentParagraphKind(.todo(checked: false)) }
+        ForEach(Array(EditorFormatCommand.menuSections.enumerated()), id: \.offset) { index, section in
+            if index > 0 { Divider() }
+            ForEach(section, id: \.self) { command in
+                Button(command.title) { editorController.perform(command) }
+            }
+        }
     }
 
     // MARK: 菜单和按键交给编辑区的事
@@ -325,7 +326,16 @@ private struct NoteEditorPane: View {
 
     private var column: NoteEditorColumn { NoteEditorLayout.column(forWidth: width) }
 
-    /// 头部和正文同宽，都在 640pt 版心里
+    /// 放进编辑器里的头部：编辑器按正文栏给它定左边和宽度，它跟正文一起滚（docs/04 第 3.5 节）
+    private var editorHeader: AnyView {
+        AnyView(
+            NoteHeader(model: model, note: note)
+                .padding(.top, NoteSpacing.xxl)
+                .tint(NoteColor.accent.color)
+        )
+    }
+
+    /// 头部和正文同宽，都在 640pt 版心里（正在读正文、白板占位时用，位置和编辑器里的头部一样）
     private var header: some View {
         let leading = column.textLeading(in: width)
         return NoteHeader(model: model, note: note)
@@ -335,16 +345,18 @@ private struct NoteEditorPane: View {
             .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    /// 文字笔记：头部固定，下面直接放自带 `NSScrollView` 的 TextKit 2 编辑器，
+    /// 文字笔记：自带 `NSScrollView` 的 TextKit 2 编辑器，头部放在编辑器里跟正文一起滚。
     /// 不套在 SwiftUI 的 `ScrollView` 里，5000 段的长文档才能只排看得见的部分。
     private var documentLayout: some View {
         VStack(spacing: 0) {
-            header
             Group {
                 if model.isLoadingSelectedDetail {
-                    ProgressView()
-                        .controlSize(.small)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    VStack(spacing: 0) {
+                        header
+                        ProgressView()
+                            .controlSize(.small)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
                 } else {
                     NoteEditorView(
                         noteID: note.id,
@@ -361,7 +373,8 @@ private struct NoteEditorPane: View {
                         onLoadMetrics: { metrics in
                             lastLoadMetrics = metrics
                         },
-                        column: column
+                        column: column,
+                        header: editorHeader
                     )
                     .onDisappear {
                         editorController.flushPendingChanges()
@@ -632,6 +645,56 @@ private struct SaveFailureBanner: View {
             Rectangle().fill(NoteColor.separator).frame(height: 1)
         }
         .accessibilityElement(children: .combine)
+    }
+}
+
+/// ⌘F 在当前笔记里查找。焦点在正文里时交给系统的“查找…”（正文自己弹查找条）；
+/// 焦点在侧栏、列表、标题、搜索框或者哪儿都不在时，系统的“查找…”找不到正文，这里接住交给 `onFind`。
+/// 只管这个窗口自己的按键，表单、弹窗里的 ⌘F 不动。
+private struct FindKeyMonitor: NSViewRepresentable {
+    let onFind: @MainActor () -> Void
+
+    func makeNSView(context: Context) -> FindKeyMonitorView {
+        let view = FindKeyMonitorView()
+        view.onFind = onFind
+        return view
+    }
+
+    func updateNSView(_ view: FindKeyMonitorView, context: Context) {
+        view.onFind = onFind
+    }
+
+    static func dismantleNSView(_ view: FindKeyMonitorView, coordinator: ()) {
+        view.stopMonitoring()
+    }
+}
+
+private final class FindKeyMonitorView: NSView {
+    var onFind: (@MainActor () -> Void)?
+    private var monitor: Any?
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        stopMonitoring()
+        guard window != nil else { return }
+        monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            let handled = MainActor.assumeIsolated { self?.handle(event) ?? false }
+            return handled ? nil : event
+        }
+    }
+
+    func stopMonitoring() {
+        if let monitor { NSEvent.removeMonitor(monitor) }
+        monitor = nil
+    }
+
+    private func handle(_ event: NSEvent) -> Bool {
+        guard let window, event.window === window else { return false }
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        guard flags == .command, event.charactersIgnoringModifiers?.lowercased() == "f" else { return false }
+        guard !(window.firstResponder is BlockTextView), let onFind else { return false }
+        onFind()
+        return true
     }
 }
 
