@@ -244,10 +244,15 @@ struct ListDataTests {
         let tags = Dictionary(uniqueKeysWithValues: snapshot.tags.map { ($0.title, $0) })
         #expect(Set(tags.keys) == ["工作", "会议"])
         #expect(tags["工作"]?.count == 2)
-        // 子标签按 Finder 的规则排（localizedStandardCompare），中文按拼音：项目在周报前面
-        #expect(tags["工作"]?.children.map(\.title) == ["项目a", "周报"])
-        #expect(tags["工作"]?.children.map(\.count) == [1, 1])
-        #expect(tags["工作"]?.children.map(\.destination) == [.tag("工作/项目a"), .tag("工作/周报")])
+        // 子标签按 Finder 的规则排（localizedStandardCompare）。顺序跟系统语言有关：中文环境按拼音，
+        // 项目在周报前面；英文环境（CI）按码位，周报在前面。所以期望值也按同样的规则算
+        let children = try #require(tags["工作"]?.children)
+        #expect(children.map(\.title) == ["周报", "项目a"].sorted { $0.localizedStandardCompare($1) == .orderedAscending })
+        #expect(children.map(\.count) == [1, 1])
+        #expect(
+            Dictionary(uniqueKeysWithValues: children.map { ($0.title, $0.destination) }) == [
+                "项目a": .tag("工作/项目a"), "周报": .tag("工作/周报"),
+            ])
         #expect(tags["会议"]?.count == 1)
     }
 
