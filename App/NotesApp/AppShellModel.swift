@@ -53,6 +53,8 @@ final class AppShellModel {
     let titleDebounceDuration: Duration
     /// 所有手写画布共用的读写入口：保存串行执行，切回笔记时先读还没写完的数据
     let inkLibrary: InkLibrary
+    /// 列表卡片的缩略图
+    let thumbnails: NoteThumbnailCache
 
     var selection: SidebarDestination? = .all
     /// 编辑区显示的笔记（多选时是最后点的那篇）
@@ -60,6 +62,8 @@ final class AppShellModel {
         didSet {
             if let oldValue, oldValue != selectedNoteID {
                 scheduleCommitPendingTitle(for: oldValue)
+                // 手写数据保存时笔记的修改时间不变，离开这篇时让它的缩略图重画
+                if let ink = previews[oldValue]?.ink { thumbnails.invalidate(ink.drawingID) }
             }
             // 从别处改了编辑区的笔记（新建、跳转、列表刷新）时，多选跟着变成只选这一篇
             if let selectedNoteID {
@@ -96,7 +100,11 @@ final class AppShellModel {
 
     var notebooks: [Notebook] = []
     var notes: [Note] = []
+    /// 列表卡片的摘要、第一张图片、手写画布（C-22 的 `observeListItems`），按笔记 ID
+    var previews: [NoteID: NoteListPreview] = [:]
     var searchSnippets: [NoteID: String] = [:]
+    /// 侧栏篇数（C-22 的 `observeNoteCounts`）
+    var counts = NoteCounts()
     var allActiveNotes: [Note] = []
     var trashedNotes: [Note] = []
     var pendingTitleDrafts: [NoteID: String] = [:]
@@ -116,6 +124,9 @@ final class AppShellModel {
     @ObservationIgnored private var listQueryGeneration: UInt64 = 0
     /// 搜索词停顿多久后才搜（docs/04 第 5.2 节）
     @ObservationIgnored var searchDebounce: Duration = .milliseconds(150)
+    /// 列表篇数到了 `listRefreshThrottleCount`，两次刷新之间至少隔这么久（见 `observeCurrentList`）
+    @ObservationIgnored var listRefreshInterval: Duration = .seconds(1)
+    @ObservationIgnored var listRefreshThrottleCount = 2_000
     /// 上一次真正查询时的搜索词（去掉首尾空白）：搜索词没变时不用再等防抖
     @ObservationIgnored private var lastQueriedSearchText: String?
     @ObservationIgnored private var backlinksGeneration: UInt64 = 0
@@ -132,6 +143,7 @@ final class AppShellModel {
         self.dependencies = dependencies
         self.titleDebounceDuration = titleDebounceDuration
         self.inkLibrary = InkLibrary(store: dependencies.ink)
+        self.thumbnails = NoteThumbnailCache(attachments: dependencies.attachments, inkLibrary: inkLibrary)
     }
 
     var activeDestination: SidebarDestination { selection ?? .all }
@@ -171,7 +183,7 @@ final class AppShellModel {
         return blocksState?.noteID != selectedNoteID
     }
 
-    var pinnedCount: Int { allActiveNotes.count { $0.isPinned } }
+    var pinnedCount: Int { counts.pinned }
 
     var navigationTitle: String {
         switch activeDestination {
@@ -194,38 +206,25 @@ final class AppShellModel {
         return build(parentID: nil)
     }
 
+    /// 标签树：存储层的篇数里每个标签都有键，包括只作为上级出现的（只有“工作/项目a”时也有“工作”）
     var tagTree: [TagNode] {
-        var allPaths: Set<String> = []
-        for note in allActiveNotes {
-            for tag in note.tags {
-                let parts = tag.split(separator: "/").map(String.init)
-                for index in parts.indices {
-                    allPaths.insert(parts[0...index].joined(separator: "/"))
-                }
-            }
+        let children = Dictionary(grouping: counts.tags.keys) { path -> String? in
+            path.lastIndex(of: "/").map { String(path[..<$0]) }
         }
         func build(prefix: String?) -> [TagNode] {
-            let candidates = allPaths.filter { path in
-                if let prefix {
-                    guard path.hasPrefix(prefix + "/") else { return false }
-                    return !path.dropFirst(prefix.count + 1).contains("/")
+            (children[prefix] ?? [])
+                .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+                .map { path in
+                    let name = path.split(separator: "/").last.map(String.init) ?? path
+                    let sub = build(prefix: path)
+                    return TagNode(
+                        id: path, name: name, count: counts.tags[path, default: 0], children: sub.isEmpty ? nil : sub)
                 }
-                return !path.contains("/")
-            }.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
-
-            return candidates.map { path in
-                let name = path.split(separator: "/").last.map(String.init) ?? path
-                let count = allActiveNotes.count { note in
-                    note.tags.contains { Tag.tag($0, isWithin: path) }
-                }
-                let sub = build(prefix: path)
-                return TagNode(id: path, name: name, count: count, children: sub.isEmpty ? nil : sub)
-            }
         }
         return build(prefix: nil)
     }
 
-    /// 侧栏要显示的全部内容。篇数先按内存里的笔记算，C-22 合并后改用存储层的篇数接口。
+    /// 侧栏要显示的全部内容。篇数用存储层算好的（`counts`）。
     var sidebarSnapshot: SidebarSnapshot {
         func notebookNodes(_ nodes: [NotebookNode]) -> [SidebarSnapshot.Node] {
             nodes.map { node in
@@ -247,9 +246,9 @@ final class AppShellModel {
             }
         }
         return SidebarSnapshot(
-            allCount: allActiveNotes.count,
-            pinnedCount: pinnedCount,
-            trashCount: trashedNotes.count,
+            allCount: counts.all,
+            pinnedCount: counts.pinned,
+            trashCount: counts.trash,
             notebooks: notebookNodes(notebookTree),
             tags: tagNodes(tagTree)
         )
@@ -285,15 +284,9 @@ final class AppShellModel {
         return title.isEmpty ? "未命名笔记" : title
     }
 
+    /// 笔记本的篇数，含子笔记本里的
     func noteCount(in notebookID: NotebookID) -> Int {
-        var ids: Set<NotebookID> = [notebookID]
-        var frontier: Set<NotebookID> = [notebookID]
-        while !frontier.isEmpty {
-            let children = notebooks.filter { $0.parentID.map(frontier.contains) == true }.map(\.id)
-            frontier = Set(children).subtracting(ids)
-            ids.formUnion(frontier)
-        }
-        return allActiveNotes.count { ids.contains($0.notebookID) }
+        counts.notebooks[notebookID, default: 0]
     }
 
     // MARK: 数据加载与订阅
@@ -338,6 +331,13 @@ final class AppShellModel {
         }
     }
 
+    func observeCounts() async {
+        for await latest in dependencies.repository.observeNoteCounts() {
+            guard !Task.isCancelled else { return }
+            if counts != latest { counts = latest }
+        }
+    }
+
     func observeCurrentList() async {
         listQueryGeneration &+= 1
         let generation = listQueryGeneration
@@ -357,10 +357,10 @@ final class AppShellModel {
         }
         lastQueriedSearchText = trimmed
 
-        for await latest in dependencies.repository.observeNotes(query) {
+        for await latest in dependencies.repository.observeListItems(query) {
             guard isCurrent() else { return }
             if trimmed.isEmpty {
-                applyListResult(notes: latest, snippets: [:], error: nil)
+                applyListResult(items: latest, snippets: [:], error: nil)
             } else {
                 do {
                     let searchQuery = SearchQuery(trimmed, scope: query.scope, kinds: query.kinds)
@@ -375,11 +375,17 @@ final class AppShellModel {
                         if hit.source != .title, snippets[hit.noteID] == nil { snippets[hit.noteID] = hit.snippet }
                     }
                     let byID = Dictionary(uniqueKeysWithValues: latest.map { ($0.id, $0) })
-                    applyListResult(notes: orderedIDs.compactMap { byID[$0] }, snippets: snippets, error: nil)
+                    applyListResult(items: orderedIDs.compactMap { byID[$0] }, snippets: snippets, error: nil)
                 } catch {
                     guard isCurrent() else { return }
-                    applyListResult(notes: [], snippets: [:], error: "搜索失败：\(error.localizedDescription)")
+                    applyListResult(items: [], snippets: [:], error: "搜索失败：\(error.localizedDescription)")
                 }
+            }
+            // 笔记多的时候限制刷新频率。存储层每次保存都重查全部卡片，编辑器自动保存会一直触发；
+            // 主线程每次要重算全部卡片、和表格里的逐行比对（1 万篇 Debug 约 40 ms）。刷完等一会儿再取下一个，
+            // 这期间的变化 AsyncStream 只留最新的一次，所以不会漏，最多晚 `listRefreshInterval` 显示
+            if latest.count >= listRefreshThrottleCount {
+                try? await Task.sleep(for: listRefreshInterval)
             }
         }
     }
@@ -405,8 +411,10 @@ final class AppShellModel {
         backlinksState = NoteBacklinksState(noteID: targetID, backlinks: hits)
     }
 
-    private func applyListResult(notes newNotes: [Note], snippets: [NoteID: String], error: String?) {
+    private func applyListResult(items: [NoteListItem], snippets: [NoteID: String], error: String?) {
+        let newNotes = items.map(\.note)
         searchSnippets = snippets
+        previews = Dictionary(items.map { ($0.id, $0.preview) }, uniquingKeysWith: { first, _ in first })
         notes = newNotes
         if let error { errorMessage = error }
         let visible = Set(newNotes.map(\.id))
@@ -472,22 +480,31 @@ final class AppShellModel {
                     currentGroup = group
                 }
             }
-            let snippet: String? =
-                searchSnippets[note.id]
-                ?? {
-                    switch note.kind {
-                    case .document: nil
-                    case .handwriting: "手写"
-                    case .whiteboard: "白板"
-                    }
-                }()
+            let preview = previews[note.id] ?? .empty
             rows.append(
                 .note(
                     NoteCardContent(
                         note: note, title: displayTitle(for: note), notebookName: notebookNames[note.notebookID],
-                        snippet: snippet, date: date)))
+                        snippet: searchSnippets[note.id] ?? Self.cardSnippet(note: note, preview: preview),
+                        thumbnail: Self.cardThumbnail(note: note, preview: preview), date: date)))
         }
         return rows
+    }
+
+    /// 卡片上的摘要（docs/04 第 2 节）：文字笔记是正文开头；手写、白板只写类型；加密笔记看不到正文，写“已加密”
+    static func cardSnippet(note: Note, preview: NoteListPreview) -> String? {
+        if note.isLocked { return "已加密" }
+        switch note.kind {
+        case .document: return preview.summary.isEmpty ? nil : preview.summary
+        case .handwriting: return "手写"
+        case .whiteboard: return "白板"
+        }
+    }
+
+    /// 卡片右边的缩略图：第一张图片，没有图片时是手写画布。加密笔记的预览是空的，没有缩略图
+    static func cardThumbnail(note: Note, preview: NoteListPreview) -> NoteThumbnail? {
+        guard !note.isLocked, note.kind != .whiteboard else { return nil }
+        return preview.firstImage.map(NoteThumbnail.image) ?? preview.ink.map(NoteThumbnail.ink)
     }
 
     // MARK: 用户操作

@@ -13,11 +13,16 @@ enum NoteListRow: Equatable {
         return nil
     }
 
+    enum Identity: Hashable {
+        case header(String)
+        case note(NoteID)
+    }
+
     /// 只看身份不看内容：身份序列没变时只刷新内容，不重载整张表。
-    var identity: String {
+    var identity: Identity {
         switch self {
-        case .header(let title): "h:\(title)"
-        case .note(let content): content.note.id.uuidString
+        case .header(let title): .header(title)
+        case .note(let content): .note(content.note.id)
         }
     }
 }
@@ -28,8 +33,10 @@ struct NoteCardContent: Equatable {
     /// 标题（包括还在防抖里没存的草稿）
     let title: String
     let notebookName: String?
-    /// 摘要：搜索命中的片段；手写笔记写“手写”、白板写“白板”。文字笔记的摘要等 C-22 的接口。
+    /// 摘要：搜索命中的片段，否则是正文开头；手写笔记写“手写”、白板写“白板”、加密笔记写“已加密”
     let snippet: String?
+    /// 右边的缩略图：第一张图片，没有图片时是手写画布
+    var thumbnail: NoteThumbnail? = nil
     /// 元信息里显示的时间（按创建时间排序时是创建时间，其余是更新时间）
     let date: Date
 }
@@ -54,6 +61,8 @@ struct NoteListTable: NSViewRepresentable {
     let onFindKey: () -> Void
     /// 右键菜单：参数是要操作的笔记（右键点在选中的笔记上就是全部选中的，否则只是点的那篇）
     let menuItems: ([NoteID]) -> [NSMenuItem]
+    /// 卡片缩略图的缓存（每个窗口一份）
+    let thumbnails: NoteThumbnailCache
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
@@ -90,6 +99,8 @@ struct NoteListTable: NSViewRepresentable {
 
         context.coordinator.table = table
         table.onWidthChange = { [weak coordinator = context.coordinator] in coordinator?.widthMayHaveChanged() }
+        // 深浅色切换时重新取缩略图：手写的笔迹颜色跟着外观变
+        table.onAppearanceChange = { [weak coordinator = context.coordinator] in coordinator?.refreshVisibleCells() }
         context.coordinator.update(from: self)
         return scrollView
     }
@@ -117,11 +128,17 @@ struct NoteListTable: NSViewRepresentable {
             table.onDeleteKey = parent.onDeleteKey
             table.onReturnKey = parent.onReturnKey
             table.onFindKey = parent.onFindKey
+            parent.thumbnails.onLoad = { [weak self] thumbnail in self?.thumbnailDidLoad(thumbnail) }
 
+            // 几千行时这里每次刷新都要走一遍，所以只比一遍：先比身份（笔记 ID），身份一样再找内容变了的行
             let newRows = parent.rows
-            if newRows != rows {
-                let sameIdentity = newRows.map(\.identity) == rows.map(\.identity)
-                let old = rows
+            let sameIdentity =
+                newRows.count == rows.count && zip(newRows, rows).allSatisfy { $0.identity == $1.identity }
+            var changed = IndexSet()
+            if sameIdentity {
+                for index in newRows.indices where newRows[index] != rows[index] { changed.insert(index) }
+            }
+            if !sameIdentity || !changed.isEmpty {
                 // 换行期间如果 AppKit 发选中变化通知，那时的行号对不上新数据，不能写回模型；
                 // 换完由下面的 applySelection 按笔记 ID 重新选
                 isApplyingSelection = true
@@ -129,8 +146,6 @@ struct NoteListTable: NSViewRepresentable {
                 rows = newRows
                 if sameIdentity {
                     // 同样的笔记、同样的顺序：只刷新内容变了的行，不打断滚动和键盘操作
-                    var changed = IndexSet()
-                    for index in rows.indices where rows[index] != old[index] { changed.insert(index) }
                     table.noteHeightOfRows(withIndexesChanged: changed)
                     for index in changed { reconfigure(row: index) }
                 } else {
@@ -154,7 +169,7 @@ struct NoteListTable: NSViewRepresentable {
             refreshVisibleCells()
         }
 
-        private func refreshVisibleCells() {
+        func refreshVisibleCells() {
             guard let table else { return }
             let visible = table.rows(in: table.visibleRect)
             for row in visible.lowerBound..<visible.upperBound { reconfigure(row: row) }
@@ -165,12 +180,36 @@ struct NoteListTable: NSViewRepresentable {
             if let cell = table.view(atColumn: 0, row: row, makeIfNecessary: false) as? NoteCardCellView,
                 case .note(let content) = rows[row]
             {
-                cell.configure(content, now: parent?.now ?? .now, snippetLines: snippetLines(for: content))
+                configure(cell, with: content)
             } else if let header = table.view(atColumn: 0, row: row, makeIfNecessary: false) as? NoteGroupHeaderView,
                 case .header(let title) = rows[row]
             {
                 header.title = title
             }
+        }
+
+        private func configure(_ cell: NoteCardCellView, with content: NoteCardContent) {
+            let thumbnail = NoteCardMeasurer.showsThumbnail(content, compact: isCompact) ? content.thumbnail : nil
+            let image = thumbnail.flatMap { parent?.thumbnails.image(for: $0, isDark: isDark) }
+            cell.configure(
+                content, now: parent?.now ?? .now, snippetLines: snippetLines(for: content), thumbnail: thumbnail,
+                thumbnailImage: image)
+        }
+
+        /// 缩略图加载好了：看得见的卡片里用到它的换上
+        private func thumbnailDidLoad(_ thumbnail: NoteThumbnail) {
+            guard let table, let thumbnails = parent?.thumbnails else { return }
+            let visible = table.rows(in: table.visibleRect)
+            for row in visible.lowerBound..<visible.upperBound {
+                guard let cell = table.view(atColumn: 0, row: row, makeIfNecessary: false) as? NoteCardCellView,
+                    cell.thumbnail == thumbnail
+                else { continue }
+                cell.setThumbnailImage(thumbnails.image(for: thumbnail, isDark: isDark))
+            }
+        }
+
+        private var isDark: Bool {
+            table?.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
         }
 
         /// 列表窄的时候摘要只显示两行、不显示缩略图（docs/04 第 8 节第 4 条）
@@ -254,7 +293,7 @@ struct NoteListTable: NSViewRepresentable {
                     tableView.makeView(withIdentifier: NoteCardCellView.identifier, owner: nil) as? NoteCardCellView
                     ?? NoteCardCellView()
                 cell.identifier = NoteCardCellView.identifier
-                cell.configure(content, now: parent?.now ?? .now, snippetLines: snippetLines(for: content))
+                configure(cell, with: content)
                 return cell
             case nil:
                 return nil
@@ -338,8 +377,14 @@ final class NoteCardMeasurer {
         return max(width, 40)
     }
 
+    /// 卡片显示缩略图吗：列表窄的时候不显示（docs/04 第 8 节第 4 条）
+    static func showsThumbnail(_ content: NoteCardContent, compact: Bool) -> Bool {
+        content.thumbnail != nil && !compact
+    }
+
     func snippetLines(for content: NoteCardContent, tableWidth: CGFloat, compact: Bool) -> Int {
         guard let snippet = content.snippet, !snippet.isEmpty else { return 0 }
+        let hasThumbnail = Self.showsThumbnail(content, compact: compact)
         let width: CGFloat
         if let cached = singleLineWidths[content.note.id], cached.snippet == snippet {
             width = cached.width
@@ -347,23 +392,25 @@ final class NoteCardMeasurer {
             width = ceil(NSAttributedString(string: snippet, attributes: [.font: NoteFont.snippet.nsFont]).size().width)
             singleLineWidths[content.note.id] = (snippet, width)
         }
-        let available = Self.textWidth(tableWidth: tableWidth, hasThumbnail: false) * 0.95
+        let available = Self.textWidth(tableWidth: tableWidth, hasThumbnail: hasThumbnail) * 0.95
         let needed = Int(ceil(width / max(available, 1)))
-        return min(max(needed, 1), NoteCardLayout.maxSnippetLines(compact: compact, hasThumbnail: false))
+        return min(max(needed, 1), NoteCardLayout.maxSnippetLines(compact: compact, hasThumbnail: hasThumbnail))
     }
 
     func rowHeight(for content: NoteCardContent, tableWidth: CGFloat, compact: Bool) -> CGFloat {
         let lines = snippetLines(for: content, tableWidth: tableWidth, compact: compact)
-        var height = 2 * (NoteCardLayout.verticalInset + NoteCardLayout.padding)
-        height += Self.titleLineHeight + NoteCardLayout.lineGap + Self.metaLineHeight
-        if lines > 0 { height += Self.snippetHeight(lines: lines) + NoteCardLayout.lineGap }
-        return ceil(height)
+        var text = Self.titleLineHeight + NoteCardLayout.lineGap + Self.metaLineHeight
+        if lines > 0 { text += Self.snippetHeight(lines: lines) + NoteCardLayout.lineGap }
+        // 只有图片没有字的笔记：卡片至少放得下缩略图
+        if Self.showsThumbnail(content, compact: compact) { text = max(text, NoteCardLayout.thumbnailSize) }
+        return ceil(2 * (NoteCardLayout.verticalInset + NoteCardLayout.padding) + text)
     }
 }
 
 /// 列表：记录焦点、处理 ⌫ 和 ↩。
 final class NoteTableView: NSTableView {
     var onWidthChange: (() -> Void)?
+    var onAppearanceChange: (() -> Void)?
     var onFocusChange: ((Bool) -> Void)?
     var onDeleteKey: (() -> Void)?
     var onReturnKey: (() -> Void)?
@@ -382,6 +429,11 @@ final class NoteTableView: NSTableView {
     }
 
     /// 宽度变了摘要行数和行高要重算（拖栏宽、窗口变宽窄、滚动条出现或消失）
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        onAppearanceChange?()
+    }
+
     override func setFrameSize(_ newSize: NSSize) {
         let widthChanged = abs(newSize.width - frame.width) > 0.5
         super.setFrameSize(newSize)
@@ -541,8 +593,12 @@ final class NoteCardCellView: NSTableCellView {
     private let titleLabel = NSTextField(labelWithString: "")
     private let snippetLabel = NSTextField(wrappingLabelWithString: "")
     private let metaLabel = NSTextField(labelWithString: "")
+    private let thumbnailView = NoteThumbnailView()
     private var snippetLines = 0
     private var hasKindIcon = false
+    /// 这张卡片显示的是哪篇笔记、哪张缩略图（缩略图异步加载好后按它找到卡片）
+    private(set) var noteID: NoteID?
+    private(set) var thumbnail: NoteThumbnail?
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -567,7 +623,8 @@ final class NoteCardCellView: NSTableCellView {
         metaLabel.maximumNumberOfLines = 1
         metaLabel.setAccessibilityElement(false)
 
-        for view in [kindIcon, titleLabel, snippetLabel, metaLabel] as [NSView] { addSubview(view) }
+        thumbnailView.setAccessibilityElement(false)
+        for view in [kindIcon, titleLabel, snippetLabel, metaLabel, thumbnailView] as [NSView] { addSubview(view) }
         setAccessibilityElement(true)
         setAccessibilityRole(.cell)
     }
@@ -595,16 +652,27 @@ final class NoteCardCellView: NSTableCellView {
         return view as? NSTableView
     }
 
-    func configure(_ content: NoteCardContent, now: Date, snippetLines: Int) {
+    /// - Parameters:
+    ///   - thumbnail: 要显示的缩略图（列表窄的时候是 nil），`thumbnailImage` 是它已经加载好的图，还没加载好时是 nil
+    func configure(
+        _ content: NoteCardContent, now: Date, snippetLines: Int, thumbnail: NoteThumbnail?, thumbnailImage: NSImage?
+    ) {
         let note = content.note
+        noteID = note.id
+        self.thumbnail = thumbnail
+        thumbnailView.isHidden = thumbnail == nil
+        thumbnailView.image = thumbnailImage
         let title = content.title.isEmpty ? "未命名笔记" : content.title
         titleLabel.stringValue = title
 
+        // 加密笔记看不到正文，标题前放锁（docs/04 没有画加密笔记的卡片，照手写笔记的样子：图标 + 摘要位置写一个词）
         let symbol: String? =
-            switch note.kind {
-            case .document: nil
-            case .handwriting: "pencil.tip"
-            case .whiteboard: "rectangle.on.rectangle"
+            if note.isLocked { "lock" } else {
+                switch note.kind {
+                case .document: nil
+                case .handwriting: "pencil.tip"
+                case .whiteboard: "rectangle.on.rectangle"
+                }
             }
         hasKindIcon = symbol != nil
         kindIcon.isHidden = symbol == nil
@@ -644,6 +712,7 @@ final class NoteCardCellView: NSTableCellView {
         // VoiceOver：“项目 A 需求评审，18 分钟前，项目 A，标签 会议，已置顶”（docs/04 第 10 节）
         var spoken = [title]
         if note.kind != .document { spoken.append(note.kind.displayName + "笔记") }
+        if case .image = thumbnail { spoken.append("有图片") }
         if !snippet.isEmpty { spoken.append(snippet) }
         spoken.append(time)
         if let notebook = content.notebookName { spoken.append(notebook) }
@@ -653,11 +722,21 @@ final class NoteCardCellView: NSTableCellView {
         needsLayout = true
     }
 
+    /// 缩略图加载好了
+    func setThumbnailImage(_ image: NSImage?) {
+        thumbnailView.image = image
+    }
+
     override func layout() {
         super.layout()
-        let content = bounds.insetBy(
+        var content = bounds.insetBy(
             dx: NoteCardLayout.horizontalInset + NoteCardLayout.padding,
             dy: NoteCardLayout.verticalInset + NoteCardLayout.padding)
+        if thumbnail != nil {
+            let side = NoteCardLayout.thumbnailSize
+            thumbnailView.frame = NSRect(x: content.maxX - side, y: content.maxY - side, width: side, height: side)
+            content.size.width -= side + NoteCardLayout.padding
+        }
         // 单元格是翻转的坐标吗：NSTableCellView 不翻转，从上往下排要换算
         var top = content.maxY
         let titleHeight = NoteCardMeasurer.titleLineHeight
@@ -678,6 +757,29 @@ final class NoteCardCellView: NSTableCellView {
         }
         let metaHeight = NoteCardMeasurer.metaLineHeight
         metaLabel.frame = NSRect(x: content.minX, y: top - metaHeight, width: content.width, height: metaHeight)
+    }
+}
+
+/// 卡片右边的缩略图：圆角，等比填满；还没加载好时是占位底色。
+final class NoteThumbnailView: NSView {
+    var image: NSImage? {
+        didSet { if image !== oldValue { needsDisplay = true } }
+    }
+
+    override var isFlipped: Bool { true }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let path = NSBezierPath(roundedRect: bounds, xRadius: NoteRadius.medium, yRadius: NoteRadius.medium)
+        path.addClip()
+        NoteColor.placeholderBackground.nsColor.setFill()
+        path.fill()
+        guard let image, image.size.width > 1 else { return }
+        // 等比填满：短边贴边，长边从中间裁
+        let scale = max(bounds.width / image.size.width, bounds.height / image.size.height)
+        let size = NSSize(width: image.size.width * scale, height: image.size.height * scale)
+        let rect = NSRect(
+            x: bounds.midX - size.width / 2, y: bounds.midY - size.height / 2, width: size.width, height: size.height)
+        image.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
     }
 }
 

@@ -62,6 +62,7 @@ private struct AppShellView: View {
         }
         .task { await model.observeAllActive() }
         .task { await model.observeTrash() }
+        .task { await model.observeCounts() }
         .task(id: model.scopeTaskKey) { await model.observeCurrentList() }
         .task(id: model.selectedNoteID) { await model.observeSelectedNoteDetail() }
         .onDisappear { model.flushAllPendingTitles() }

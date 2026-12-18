@@ -3,6 +3,7 @@ import Foundation
 import NoteCore
 import NoteDesign
 import NoteEditor
+import NoteInk
 import Testing
 
 @testable import NotesApp
@@ -295,7 +296,7 @@ struct SelectionDrawingTests {
         let lines = measurer.snippetLines(for: content, tableWidth: 330, compact: false)
         #expect(lines == 1)
         let cell = NoteCardCellView(frame: .zero)
-        cell.configure(content, now: .now, snippetLines: lines)
+        cell.configure(content, now: .now, snippetLines: lines, thumbnail: nil, thumbnailImage: nil)
         cell.frame = NSRect(
             x: 0, y: 0, width: 330, height: measurer.rowHeight(for: content, tableWidth: 330, compact: false))
         cell.layoutSubtreeIfNeeded()
@@ -347,7 +348,9 @@ struct NoteListSelectionSyncTests {
         NoteListTable(
             rows: rows, selection: selection, primary: primary, now: .now,
             onSelectionChange: { recorder.changes.append(($0, $1)) }, onFocusChange: { _ in },
-            onDeleteKey: {}, onReturnKey: {}, onFindKey: {}, menuItems: { _ in [] })
+            onDeleteKey: {}, onReturnKey: {}, onFindKey: {}, menuItems: { _ in [] },
+            thumbnails: NoteThumbnailCache(
+                attachments: InMemoryAttachmentStore(), inkLibrary: InkLibrary(store: InMemoryInkStore())))
     }
 
     private func cards(_ count: Int) -> [NoteListRow] {

@@ -1,8 +1,11 @@
 #if DEBUG
-    import Foundation
+    import AppKit
     import NoteCore
+    import NoteInk
+    import PencilKit
 
-    /// 调试菜单：生成一批示例笔记，用来实机看列表分组、几千篇时的滚动、侧栏的层级。只在 Debug 编译里有。
+    /// 调试菜单：生成一批示例笔记，用来实机看列表分组、几千篇时的滚动、侧栏的层级、卡片的摘要和缩略图。
+    /// 只在 Debug 编译里有。每 7 篇有一篇带图片（每 41 篇有一篇只有图片），每 17 篇有一篇手写，每 97 篇有一篇加密。
     extension AppShellModel {
         func createSampleNotes(count: Int) async {
             let repository = dependencies.repository
@@ -31,44 +34,107 @@
                     "检视阅读：先花十五分钟看目录、序言和索引，判断这本书值不值得精读。",
                     "Mixed 中英文 content to check line wrapping in the list card snippet.",
                 ]
+                let images = try await sampleImages()
+                let drawing = InkDrawingCodec.encode(Self.sampleDrawing())
                 let now = Date.now
-                for index in 0..<count {
-                    // 越往后越旧：前几篇是今天，接着是本周，其余散在过去几个月
-                    let age: TimeInterval =
-                        index < 3 ? Double(index) * 1500 : index < 8 ? Double(index) * 36000 : Double(index) * 5400
-                    let date = now.addingTimeInterval(-age)
-                    let kind: NoteKind = index % 17 == 5 ? .handwriting : .document
-                    let note = Note(
-                        notebookID: books[index % books.count].id,
-                        kind: kind,
-                        title: "\(titles[index % titles.count]) \(index + 1)",
-                        tags: index % 3 == 0 ? [tags[(index / 3) % tags.count]] : [],
-                        isPinned: index == 1 || index == 9,
-                        createdAt: date,
-                        updatedAt: date
-                    )
-                    let key = SortKey.between(nil, nil)
-                    let blocks: [Block] =
+                let ink = dependencies.ink
+                let bookIDs = books.map(\.id)
+                // 在后台写：放在主线程上的话，每写一篇都要等列表刷新完，几千篇的库里会非常慢
+                try await Task.detached(priority: .userInitiated) {
+                    for index in 0..<count {
+                        // 越往后越旧：前几篇是今天，接着是本周，其余散在过去几个月
+                        let age: TimeInterval =
+                            index < 3 ? Double(index) * 1500 : index < 8 ? Double(index) * 36000 : Double(index) * 5400
+                        let date = now.addingTimeInterval(-age)
+                        let kind: NoteKind = index % 17 == 5 ? .handwriting : .document
+                        let note = Note(
+                            notebookID: bookIDs[index % bookIDs.count],
+                            kind: kind,
+                            title: "\(titles[index % titles.count]) \(index + 1)",
+                            tags: index % 3 == 0 ? [tags[(index / 3) % tags.count]] : [],
+                            isPinned: index == 1 || index == 9,
+                            isLocked: index % 97 == 11,
+                            createdAt: date,
+                            updatedAt: date
+                        )
+                        let key = SortKey.between(nil, nil)
+                        let blocks: [Block]
                         switch kind {
                         case .handwriting:
-                            [
-                                Block(
-                                    noteID: note.id, sortKey: key,
-                                    content: .ink(InkRef(width: 800, height: 1100, paper: .lined)))
-                            ]
+                            let canvas = InkRef(width: 800, height: 1100, paper: .lined)
+                            try await ink.save(canvas.drawingID, data: drawing)
+                            blocks = [Block(noteID: note.id, sortKey: key, content: .ink(canvas))]
                         default:
-                            [
-                                Block(
-                                    noteID: note.id, sortKey: key,
-                                    content: .paragraph(RichText(sentences[index % sentences.count])))
-                            ]
+                            let image = images[index % images.count]
+                            let text = Block(
+                                noteID: note.id, sortKey: key,
+                                content: .paragraph(RichText(sentences[index % sentences.count])))
+                            let picture = Block(
+                                noteID: note.id, sortKey: SortKey.between(key, nil), content: .image(image, width: nil))
+                            blocks = index % 41 == 9 ? [picture] : index % 7 == 2 ? [text, picture] : [text]
                         }
-                    try await repository.create(note, blocks: blocks)
-                }
+                        try await repository.create(note, blocks: blocks)
+                    }
+                }.value
                 await loadNotebooks()
             } catch {
                 errorMessage = "示例笔记没生成完：\(error.localizedDescription)"
             }
+        }
+
+        /// 两张示例图片：横的和竖的，看缩略图是不是等比填满。只画色块，不写字
+        private func sampleImages() async throws -> [AttachmentRef] {
+            var refs: [AttachmentRef] = []
+            for (index, size) in [CGSize(width: 640, height: 360), CGSize(width: 300, height: 520)].enumerated() {
+                guard
+                    let context = CGContext(
+                        data: nil, width: Int(size.width), height: Int(size.height), bitsPerComponent: 8,
+                        bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+                else { continue }
+                let sky = CGColor(srgbRed: 0.96, green: 0.72, blue: 0.55, alpha: 1)  // design-tokens: allow（示例图片的内容）
+                let hills = CGColor(srgbRed: 0.42, green: 0.2, blue: 0.22, alpha: 1)  // design-tokens: allow（示例图片的内容）
+                context.setFillColor(sky)
+                context.fill(CGRect(origin: .zero, size: size))
+                context.setFillColor(hills)
+                context.move(to: CGPoint(x: 0, y: 0))
+                context.addLine(to: CGPoint(x: 0, y: size.height * 0.35))
+                context.addLine(to: CGPoint(x: size.width * 0.3, y: size.height * 0.6))
+                context.addLine(to: CGPoint(x: size.width * 0.55, y: size.height * 0.3))
+                context.addLine(to: CGPoint(x: size.width * 0.8, y: size.height * 0.55))
+                context.addLine(to: CGPoint(x: size.width, y: size.height * 0.4))
+                context.addLine(to: CGPoint(x: size.width, y: 0))
+                context.fillPath()
+                guard let image = context.makeImage(),
+                    let png = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])
+                else { continue }
+                refs.append(
+                    try await dependencies.attachments.importData(
+                        png, fileName: "sample-\(index + 1).png", mimeType: "image/png"))
+            }
+            return refs
+        }
+
+        /// 示例手写：一个大框、两条线、一个小框，像设计稿里的“首页结构草图”
+        private static func sampleDrawing() -> PKDrawing {
+            let brush = InkBrush()
+            func stroke(_ points: [CGPoint]) -> PKStroke? {
+                let samples = points.enumerated().map { InkSample(location: $1, timestamp: Double($0) * 0.01) }
+                return InkStrokeConverter.makeStroke(from: samples, brush: brush, creationDate: .now)
+            }
+            func box(_ rect: CGRect) -> [CGPoint] {
+                [
+                    rect.origin, CGPoint(x: rect.maxX, y: rect.minY), CGPoint(x: rect.maxX, y: rect.maxY),
+                    CGPoint(x: rect.minX, y: rect.maxY), rect.origin,
+                ]
+            }
+            let strokes = [
+                stroke(box(CGRect(x: 120, y: 120, width: 420, height: 90))),
+                stroke([CGPoint(x: 120, y: 260), CGPoint(x: 290, y: 260)]),
+                stroke([CGPoint(x: 120, y: 310), CGPoint(x: 260, y: 310)]),
+                stroke(box(CGRect(x: 340, y: 240, width: 200, height: 150))),
+            ]
+            return PKDrawing(strokes: strokes.compactMap { $0 })
         }
     }
 #endif

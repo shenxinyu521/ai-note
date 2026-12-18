@@ -25,7 +25,8 @@ struct NoteListView: View {
                 },
                 onReturnKey: { model.send(.focus) },
                 onFindKey: { model.send(.find) },
-                menuItems: contextMenuItems
+                menuItems: contextMenuItems,
+                thumbnails: model.thumbnails
             )
         }
         .overlay {
