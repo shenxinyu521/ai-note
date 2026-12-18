@@ -1,6 +1,7 @@
 import Foundation
 import GRDB
 import NoteCore
+import NoteCoreTesting
 import NoteSearch
 import NoteStore
 import SQLite3
@@ -36,6 +37,10 @@ struct SearchQualityTests {
     /// - 这 5 轮合在一起的 P95 < 100 ms：查询普遍忽快忽慢也算退化。
     /// - 连预热在内，任何一次都 < 500 ms：挡住只偶尔出现、但慢得多的退化。
     @Test func tenThousandNotesQueryUnder100Milliseconds() async throws {
+        try await PerformanceTestGate.exclusively { try await measureTenThousandNotesQuery() }
+    }
+
+    private func measureTenThousandNotesQuery() async throws {
         let directory = FileManager.default.temporaryDirectory.appending(component: "fts-10k-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: directory) }
         let library = try NoteLibrary.open(at: directory, extensions: [FTSSearchService.storeExtension])

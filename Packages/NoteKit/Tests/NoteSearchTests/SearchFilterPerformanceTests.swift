@@ -1,6 +1,7 @@
 import Foundation
 import GRDB
 import NoteCore
+import NoteCoreTesting
 import NoteSearch
 import NoteStore
 import Testing
@@ -10,6 +11,10 @@ import Testing
 @Suite("全文搜索：万篇带筛选的速度", .serialized)
 struct SearchFilterPerformanceTests {
     @Test func tenThousandNotesWithFiltersUnder100Milliseconds() async throws {
+        try await PerformanceTestGate.exclusively { try await measureTenThousandNotesWithFilters() }
+    }
+
+    private func measureTenThousandNotesWithFilters() async throws {
         let directory = FileManager.default.temporaryDirectory.appending(component: "fts-filter-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: directory) }
         let library = try NoteLibrary.open(at: directory, extensions: [FTSSearchService.storeExtension])
