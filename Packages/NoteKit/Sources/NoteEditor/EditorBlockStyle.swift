@@ -42,6 +42,10 @@ extension NSAttributedString.Key {
     /// 行内代码、高亮的圆角底色（`NSColor`）。系统的 `.backgroundColor` 只能画直角，
     /// 这个由 `BlockTextLayoutFragment` 画成圆角（docs/04 第 3.6 节，`NoteRadius.small`）。
     public static let noteRoundedBackground = NSAttributedString.Key("dev.ainote.roundedBackground")
+
+    /// 斜体里的中文换成了倾斜的回退字体时，记下原来的斜体字体（`NSFont`），这些字以后不是中文了换回来。
+    /// 只管显示，不存（见 `NoteEditorDocumentMapper.applyItalicCJKSlant`）。
+    public static let noteItalicFont = NSAttributedString.Key("dev.ainote.italicFont")
 }
 
 // MARK: - 块类型枚举
@@ -64,6 +68,14 @@ public enum EditorBlockKind: Hashable, Sendable {
     case ink
     case embed
     case table
+
+    /// 能装子块的块（`Block.parentID` 指向它）：折叠块的内容、表格的单元格。列表的层级另外按缩进算。
+    public var canContainChildBlocks: Bool {
+        switch self {
+        case .toggle, .table: true
+        default: false
+        }
+    }
 
     /// 标题级别的范围（docs/04 第 5.1 节：标题 1～6）。
     public static let headingLevels = 1...6
@@ -309,6 +321,7 @@ public final class EditorStylePalette {
         attrs[.underlineStyle] = nil
         attrs[.link] = nil
         attrs[.noteRoundedBackground] = nil
+        attrs[.noteItalicFont] = nil
         if case .todo(checked: true) = kind {
             // 勾上的待办自带删除线
         } else {

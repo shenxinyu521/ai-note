@@ -488,6 +488,7 @@ public final class BlockTextView: NSTextView {
         if paragraphsChanged {
             normalizeDocumentStructure()
         }
+        refreshItalicCJKSlantAroundSelection()
         scheduleOrEmitConfirmedChange()
     }
 
@@ -504,8 +505,15 @@ public final class BlockTextView: NSTextView {
         let resigned = super.resignFirstResponder()
         if resigned {
             flushPendingConfirmedChange()
+            EditorFocus.shared.refreshSoon()
         }
         return resigned
+    }
+
+    public override func becomeFirstResponder() -> Bool {
+        let accepted = super.becomeFirstResponder()
+        if accepted { EditorFocus.shared.refreshSoon() }
+        return accepted
     }
 
     // MARK: - 光标和输入
@@ -1303,6 +1311,7 @@ public final class BlockTextView: NSTextView {
             text.setAttributes(
                 styledAttributes(from: attrs, kind: kind, blockID: blockID, level: level), range: subRange)
         }
+        NoteEditorDocumentMapper.applyItalicCJKSlant(in: text, range: range)
     }
 
     /// 将块级样式属性应用到指定段落范围，同时保留段落内的行内标记（如粗体、斜体、链接）。
@@ -1481,6 +1490,30 @@ public final class BlockTextView: NSTextView {
         if trailingChanged {
             invalidateParagraphLayout(aroundUTF16Location: nsString.length)
         }
+    }
+
+    /// 打字、输入法上屏以后，光标所在段落里斜体的中文换成倾斜的字体，不再是中文的字换回斜体字体
+    /// （见 `NoteEditorDocumentMapper.applyItalicCJKSlant`）。不进撤销栈：只改显示用的字体。
+    private func refreshItalicCJKSlantAroundSelection() {
+        guard let storage = textStorage, storage.length > 0 else { return }
+        let info = paragraphInfo(atUTF16Location: selectedRange().location)
+        guard info.fullRange.length > 0 else { return }
+        var needsUpdate = false
+        storage.enumerateAttributes(in: info.fullRange) { attrs, _, stop in
+            if attrs[.noteItalic] != nil || attrs[.noteItalicFont] != nil {
+                needsUpdate = true
+                stop.pointee = true
+            }
+        }
+        guard needsUpdate else { return }
+        let wasProgrammatic = isProgrammaticMutation
+        isProgrammaticMutation = true
+        editorUndoManager.disableUndoRegistration()
+        blockContentStorage.performEditingTransaction {
+            NoteEditorDocumentMapper.applyItalicCJKSlant(in: storage, range: info.fullRange)
+        }
+        editorUndoManager.enableUndoRegistration()
+        isProgrammaticMutation = wasProgrammatic
     }
 
     /// 末尾空段落的装饰（列表圆点、勾选框、序号）记在最后一段的片段上（`trailingDecoration`），片段生成时定下来。

@@ -239,6 +239,7 @@ public enum NoteEditorDocumentMapper {
             }
         }
 
+        applyItalicCJKSlant(in: output, range: NSRange(location: 0, length: output.length))
         output.endEditing()
         return MappedEditorDocument(
             attributedString: output,
@@ -248,6 +249,80 @@ public enum NoteEditorDocumentMapper {
     }
 
     /// 从编辑器当前的 `NSAttributedString` 提取 `[Block]` 并计算相对 `baseline` 的最小 `BlockChangeSet`。
+    /// 斜体里的中日韩文字直接设成倾斜的回退字体（`NoteFont.editorObliqueFallback`），别的字用斜体字体本身。
+    /// macOS 26 的 Core Text 回退时不认 cascadeList 里描述带的矩阵，只能这样；换下来的斜体字体记在
+    /// `.noteItalicFont` 里，这些字以后不是中文了（比如在中文后面接着打英文）换回来。不是斜体的字去掉这个记号。
+    /// 只改显示用的字体，存的时候只看格式记号，不受影响。
+    public static func applyItalicCJKSlant(in text: NSMutableAttributedString, range: NSRange) {
+        let range = NSIntersectionRange(range, NSRange(location: 0, length: text.length))
+        guard range.length > 0 else { return }
+        let string = text.string as NSString
+        var fonts: [(range: NSRange, font: NSFont, italicFont: NSFont?)] = []
+        var cleared: [NSRange] = []
+        text.enumerateAttributes(in: range) { attrs, runRange, _ in
+            let remembered = attrs[.noteItalicFont] as? NSFont
+            guard (attrs[.noteItalic] as? Bool) == true, let italic = remembered ?? (attrs[.font] as? NSFont) else {
+                if remembered != nil { cleared.append(runRange) }
+                return
+            }
+            var cursor = runRange.location
+            let end = NSMaxRange(runRange)
+            while cursor < end {
+                let found = string.rangeOfCharacter(
+                    from: cjkCharacters, range: NSRange(location: cursor, length: end - cursor))
+                let cjkStart = found.location == NSNotFound ? end : found.location
+                if cjkStart > cursor {
+                    fonts.append((NSRange(location: cursor, length: cjkStart - cursor), italic, nil))
+                }
+                guard found.location != NSNotFound else { break }
+                var cjkEnd = NSMaxRange(found)
+                while cjkEnd < end {
+                    let next = string.rangeOfCharacter(
+                        from: cjkCharacters, options: .anchored, range: NSRange(location: cjkEnd, length: end - cjkEnd))
+                    guard next.location != NSNotFound else { break }
+                    cjkEnd = NSMaxRange(next)
+                }
+                let segment = NSRange(location: cjkStart, length: cjkEnd - cjkStart)
+                if let slanted = NoteFont.editorObliqueFallback(for: italic, text: string.substring(with: segment)) {
+                    fonts.append((segment, slanted, italic))
+                } else {
+                    fonts.append((segment, italic, nil))
+                }
+                cursor = cjkEnd
+            }
+        }
+        for range in cleared { text.removeAttribute(.noteItalicFont, range: range) }
+        for item in fonts {
+            var effective = NSRange()
+            let current = text.attribute(.font, at: item.range.location, effectiveRange: &effective) as? NSFont
+            let currentItalic = text.attribute(.noteItalicFont, at: item.range.location, effectiveRange: nil) as? NSFont
+            if current == item.font, currentItalic == item.italicFont, NSMaxRange(effective) >= NSMaxRange(item.range) {
+                continue
+            }
+            text.addAttribute(.font, value: item.font, range: item.range)
+            if let italicFont = item.italicFont {
+                text.addAttribute(.noteItalicFont, value: italicFont, range: item.range)
+            } else {
+                text.removeAttribute(.noteItalicFont, range: item.range)
+            }
+        }
+    }
+
+    /// 中日韩文字和全角标点（苹方、冬青黑体这类没有斜体的字体显示的字）
+    private static let cjkCharacters: CharacterSet = {
+        var set = CharacterSet()
+        let ranges: [ClosedRange<UInt32>] = [
+            0x2E80...0x2FDF, 0x3000...0x33FF, 0x3400...0x4DBF, 0x4E00...0x9FFF, 0xAC00...0xD7AF, 0xF900...0xFAFF,
+            0xFE30...0xFE4F, 0xFF00...0xFFEF, 0x20000...0x2FA1F,
+        ]
+        for range in ranges {
+            if let lower = Unicode.Scalar(range.lowerBound), let upper = Unicode.Scalar(range.upperBound) {
+                set.insert(charactersIn: lower...upper)
+            }
+        }
+        return set
+    }()
+
     public static func extractBlocksAndChangeSet(
         from attributedString: NSAttributedString,
         noteID: NoteID,
@@ -427,9 +502,10 @@ public enum NoteEditorDocumentMapper {
             collected.append((blockID, kind, level, content))
         }
 
-        // 父块：缩进的列表项挂在上一级最近的列表项下面；别的块保留原来的父块（M2 的折叠块、表格），
-        // 但原来挂在列表项下面、现在不缩进或者不再是列表的，改回顶层。
-        let listItemIDs = Set(collected.lazy.filter { $0.kind.isListLike }.map(\.id))
+        // 父块：缩进的列表项挂在上一级最近的列表项下面。别的块只有原来的父块还在这篇文档里、而且是能装子块的
+        // 折叠块、表格时才保留，其余一律改回顶层：存储层删块时顺着 parentID 连子块一起删，
+        // 挂在正文、标题或者已经删掉的块下面，删掉上一行就会把它也带走。
+        let containerIDs = Set(collected.lazy.filter { $0.kind.canContainChildBlocks }.map(\.id))
         var walker = ListStructureWalker()
         var results: [ExtractedDescriptor] = []
         results.reserveCapacity(collected.count)
@@ -438,7 +514,7 @@ public enum NoteEditorDocumentMapper {
             let parentID: BlockID?
             if let parentIndex = list.parentIndex {
                 parentID = collected[parentIndex].id
-            } else if let preserved = metadata[item.id]?.parentID, !listItemIDs.contains(preserved) {
+            } else if let preserved = metadata[item.id]?.parentID, containerIDs.contains(preserved) {
                 parentID = preserved
             } else {
                 parentID = nil

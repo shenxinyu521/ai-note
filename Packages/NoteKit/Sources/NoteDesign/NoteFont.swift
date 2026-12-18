@@ -164,6 +164,8 @@ extension NoteFont {
     /// 给斜体字体配上倾斜的中日韩回退字体：英文走 SF Pro 的真斜体，中文落到回退字体（苹方等）时按
     /// `italicObliqueness` 倾斜。TextKit 2 不认 `.obliqueness` 属性，只能把倾斜放进字体的矩阵里。
     /// 回退字体由系统按文字挑（`CTFontCreateForString`），不写死字体名。
+    /// 只有 macOS 27 起回退时认这里的矩阵（CI 上 macOS 26 实测是正的）；已经打出来的字由编辑器另外直接设成
+    /// `editorObliqueFallback` 的字体，这里管的是输入法正在组合的字。
     private static func withObliqueCJKFallback(_ font: NSFont, upright: NSFont) -> NSFont {
         var skew = CGAffineTransform(a: 1, b: 0, c: italicObliqueness, d: 1, tx: 0, ty: 0)
         var cascade: [NSFontDescriptor] = []
@@ -179,6 +181,18 @@ extension NoteFont {
         guard !cascade.isEmpty else { return font }
         let descriptor = font.fontDescriptor.addingAttributes([.cascadeList: cascade])
         return NSFont(descriptor: descriptor, size: font.pointSize) ?? font
+    }
+
+    /// 斜体里一段中日韩文字实际该用的字体：斜体字体自己没有这些字时系统挑的回退字体（苹方等），按
+    /// `italicObliqueness` 倾斜。斜体字体自己就能显示的（英文）返回 `nil`。
+    /// macOS 26 的 Core Text 回退时不认 cascadeList 里描述带的矩阵，所以编辑器把这个字体直接设在这些字上。
+    public static func editorObliqueFallback(for italic: NSFont, text: String) -> NSFont? {
+        let length = (text as NSString).length
+        guard length > 0 else { return nil }
+        let fallback = CTFontCreateForString(italic as CTFont, text as CFString, CFRange(location: 0, length: length))
+        guard CTFontCopyPostScriptName(fallback) as String != italic.fontName else { return nil }
+        var skew = CGAffineTransform(a: 1, b: 0, c: italicObliqueness, d: 1, tx: 0, ty: 0)
+        return CTFontCreateCopyWithAttributes(fallback, italic.pointSize, &skew, nil) as NSFont
     }
 
     /// 笔记链接：中等粗细（docs/04 第 5.1 节）。本来就比中等粗的（标题、粗体）不变。

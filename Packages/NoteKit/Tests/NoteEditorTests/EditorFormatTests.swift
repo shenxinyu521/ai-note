@@ -66,6 +66,83 @@ struct EditorFormatTests {
         return saved(reopened)
     }
 
+    // MARK: 父块
+
+    /// 审阅发现：缩进的列表项改回正文后还挂在原来的父块下面，删掉父块那一行，存储层顺着 parentID 把它也软删除了，
+    /// 下次打开就没了。只有折叠块、表格这类能装子块的块才保留原来的父块。
+    @Test("两级列表改回正文、删掉第一行，第二行重开后还在")
+    func unindentedBlockSurvivesParentDeletion() async throws {
+        let noteID = UUID()
+        var content = blocks([.bulletItem("甲项"), .bulletItem("乙项")], noteID: noteID)
+        content[1].parentID = content[0].id
+        let repository = InMemoryRepository()
+        try await repository.create(Note(id: noteID, notebookID: UUID(), title: "测试"), blocks: content)
+
+        // 全选改回正文，存一次
+        let (_, textView) = makeEditor()
+        textView.load(blocks: try await repository.blocks(of: noteID), noteID: noteID)
+        textView.setSelectedRange(NSRange(location: 0, length: textView.string.utf16.count))
+        textView.perform(.bulletList)
+        #expect(saved(textView).map(\.content) == [.paragraph("甲项"), .paragraph("乙项")])
+        #expect(saved(textView).map(\.parentID) == [nil, nil], "正文不挂在别的块下面")
+        try await repository.apply(textView.currentBlocksAndChangeSet().changeSet, to: noteID)
+
+        // 重新载入，删掉第一行，再存
+        let (_, second) = makeEditor()
+        second.load(blocks: try await repository.blocks(of: noteID), noteID: noteID)
+        second.setSelectedRange(NSRange(location: 0, length: 3))
+        second.deleteBackward(nil)
+        endEvent()
+        #expect(second.string == "乙项")
+        try await repository.apply(second.currentBlocksAndChangeSet().changeSet, to: noteID)
+
+        let stored = try await repository.blocks(of: noteID)
+        #expect(stored.map(\.content) == [.paragraph("乙项")])
+    }
+
+    @Test("同一次保存里把子项改回正文、删掉父项，子项也还在")
+    func unindentAndDeleteParentInOneSave() async throws {
+        let noteID = UUID()
+        var content = blocks([.bulletItem("甲项"), .bulletItem("乙项")], noteID: noteID)
+        content[1].parentID = content[0].id
+        let repository = InMemoryRepository()
+        try await repository.create(Note(id: noteID, notebookID: UUID(), title: "测试"), blocks: content)
+        let (_, textView) = makeEditor()
+        textView.load(blocks: content, noteID: noteID)
+        textView.setSelectedRange(NSRange(location: 0, length: textView.string.utf16.count))
+        textView.perform(.bulletList)
+        endEvent()
+        textView.setSelectedRange(NSRange(location: 0, length: 3))
+        textView.deleteBackward(nil)
+        endEvent()
+        let change = textView.currentBlocksAndChangeSet().changeSet
+        #expect(change.deletions == [content[0].id])
+        try await repository.apply(change, to: noteID)
+        #expect(try await repository.blocks(of: noteID).map(\.content) == [.paragraph("乙项")])
+    }
+
+    @Test("父块不在文档里、或者成了正文、标题，子块改回顶层；折叠块的子块保留父块")
+    func preservedParentOnlyForContainers() throws {
+        let noteID = UUID()
+        var content = blocks(
+            [
+                .toggle("折叠"), .paragraph("折叠里的字"), .heading(level: 2, text: "标题"), .paragraph("挂在标题下"),
+                .paragraph("父块已经不在"),
+            ], noteID: noteID)
+        content[1].parentID = content[0].id
+        content[3].parentID = content[2].id
+        content[4].parentID = UUID()
+        let (_, textView) = makeEditor()
+        textView.load(blocks: content, noteID: noteID)
+        // 随便改一处，触发写入
+        textView.setSelectedRange(NSRange(location: textView.string.utf16.count, length: 0))
+        type("。", into: textView)
+        let parents = Dictionary(uniqueKeysWithValues: saved(textView).map { ($0.id, $0.parentID) })
+        #expect(parents[content[1].id] == content[0].id)
+        #expect(parents[content[3].id] == .some(nil))
+        #expect(parents[content[4].id] == .some(nil))
+    }
+
     // MARK: 遗留问题 (a)：装饰压在文字上
 
     /// C-08 的片段在 `renderingOrigin.x + 4` 画圆点、序号、勾选框，而片段的原点已经是文字起点（算上了缩进），
@@ -175,21 +252,62 @@ struct EditorFormatTests {
             blocks: blocks([.paragraph(RichText(runs: [TextRun("中文abc", marks: [.italic])]))], noteID: noteID),
             noteID: noteID)
         let storage = try #require(textView.textStorage)
-        // TextKit 2 不认 `.obliqueness`，倾斜要在实际画中文的那个字体的矩阵里
+        // TextKit 2 不认 `.obliqueness`，倾斜要在实际画中文的那个字体的矩阵里。macOS 26 回退时不认
+        // cascadeList 的矩阵，所以中文字上直接设的字体就得是斜的（`fontSkew`），不能只靠回退（`drawingSkew`）
+        #expect(fontSkew(of: storage, at: 0) == NoteFont.italicObliqueness)
         #expect(drawingSkew(of: storage, at: 0) == NoteFont.italicObliqueness)
         #expect(drawingSkew(of: storage, at: 2) == 0, "英文是 SF Pro 的真斜体，不再错切")
         let latin = try #require(storage.attribute(.font, at: 2, effectiveRange: nil) as? NSFont)
         #expect(latin.fontDescriptor.symbolicTraits.contains(.italic))
 
-        // 接着打中文：沿用斜体字体，也倾斜
+        // 接着打中文：也倾斜
         textView.setSelectedRange(NSRange(location: storage.length, length: 0))
         type("再打", into: textView)
+        #expect(fontSkew(of: storage, at: storage.length - 1) == NoteFont.italicObliqueness)
         #expect(drawingSkew(of: storage, at: storage.length - 1) == NoteFont.italicObliqueness)
+        // 中文后面接着打英文：换回 SF Pro 的真斜体，不用倾斜的苹方
+        type("xyz", into: textView)
+        let typedLatin = try #require(storage.attribute(.font, at: storage.length - 1, effectiveRange: nil) as? NSFont)
+        #expect(typedLatin == latin)
+        #expect(drawingSkew(of: storage, at: storage.length - 1) == 0)
+        #expect(saved(textView)[0].content == .paragraph(RichText(runs: [TextRun("中文abc再打xyz", marks: [.italic])])))
 
         // 不是斜体的中文不倾斜
         textView.setSelectedRange(NSRange(location: 0, length: storage.length))
         textView.perform(.italic)
+        #expect(fontSkew(of: storage, at: 0) == 0)
         #expect(drawingSkew(of: storage, at: 0) == 0)
+        // 撤销回到斜体，中文又是斜的
+        endEvent()
+        textView.undoManager?.undo()
+        #expect(fontSkew(of: storage, at: 0) == NoteFont.italicObliqueness)
+    }
+
+    @Test("在笔记里复制斜体的中文再粘贴，还是斜体")
+    func italicCJKSurvivesCopyPaste() throws {
+        let noteID = UUID()
+        let (_, textView) = makeEditor()
+        textView.load(
+            blocks: blocks(
+                [.paragraph(RichText(runs: [TextRun("中文abc", marks: [.italic])])), .paragraph("")], noteID: noteID),
+            noteID: noteID)
+        let pasteboard = NSPasteboard(name: NSPasteboard.Name("dev.ainote.tests.\(UUID().uuidString)"))
+        defer { pasteboard.releaseGlobally() }
+        textView.setSelectedRange(NSRange(location: 0, length: 5))
+        // 和按 ⌘C 一样：类型用编辑器自己报的（系统给的是旧名字）
+        #expect(textView.writeSelection(to: pasteboard, types: textView.writablePasteboardTypes))
+
+        textView.setSelectedRange(NSRange(location: 6, length: 0))
+        #expect(textView.readSelection(from: pasteboard, type: .rtf))
+        #expect(saved(textView)[1].content == .paragraph(RichText(runs: [TextRun("中文abc", marks: [.italic])])))
+        let storage = try #require(textView.textStorage)
+        #expect(fontSkew(of: storage, at: 6) == NoteFont.italicObliqueness)
+    }
+
+    /// 第 `index` 个字上直接设的字体（不算回退）的横向错切
+    private func fontSkew(of storage: NSTextStorage, at index: Int) -> CGFloat {
+        guard let font = storage.attribute(.font, at: index, effectiveRange: nil) as? NSFont else { return .nan }
+        return CTFontGetMatrix(font as CTFont).c
     }
 
     /// 画第 `index` 个字时 Core Text 实际用的字体（回退之后）的横向错切：按这一个字排一行，看排出来的字体
@@ -522,6 +640,28 @@ struct EditorFormatTests {
                 == .paragraph(RichText(runs: [TextRun("开头"), TextRun("外部粗体", marks: [.bold]), TextRun("普通")])))
         let font = try #require(textView.textStorage?.attribute(.font, at: 3, effectiveRange: nil) as? NSFont)
         #expect(font.pointSize == NoteFont.editorBody.nsFont.pointSize)
+    }
+
+    /// 审阅发现：原文里有 `\r\n` 或 `\r` 时退回成没有属性的纯文字，粗体、斜体全丢。
+    /// RTF 里写成 `\u13` 的回车读进来就是 `\r`。
+    @Test("粘贴的文字里带 \\r\\n、\\r 换行，格式也保留", arguments: [#"\u13\u10"#, #"\u13"#])
+    func foreignPasteWithCarriageReturnsKeepsMarks(newline: String) throws {
+        let noteID = UUID()
+        let (_, textView) = makeEditor()
+        textView.load(blocks: blocks([.paragraph("")], noteID: noteID), noteID: noteID)
+        let rtf = #"{\rtf1\ansi {\b bold}\uc0"# + newline + #"{\i ital}}"#
+        let pasteboard = NSPasteboard(name: NSPasteboard.Name("dev.ainote.tests.\(UUID().uuidString)"))
+        pasteboard.clearContents()
+        pasteboard.setData(Data(rtf.utf8), forType: .rtf)
+        #expect(textView.readSelection(from: pasteboard, type: .rtf))
+        pasteboard.releaseGlobally()
+
+        #expect(textView.string == "bold\nital")
+        #expect(
+            saved(textView).map(\.content) == [
+                .paragraph(RichText(runs: [TextRun("bold", marks: [.bold])])),
+                .paragraph(RichText(runs: [TextRun("ital", marks: [.italic])])),
+            ])
     }
 
     // MARK: 遗留问题 (b)、(c)：正文栏和头部

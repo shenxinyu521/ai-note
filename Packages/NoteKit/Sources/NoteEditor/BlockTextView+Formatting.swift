@@ -31,34 +31,14 @@ extension BlockTextView {
         }
     }
 
-    /// 菜单栏“格式”菜单用：在当前窗口的编辑器里执行。
-    /// 焦点在编辑器里就用它；焦点在侧栏、列表这类地方，用窗口里的编辑器，执行完把焦点放过去；
-    /// 正在别的输入框里打字（比如标题）时不执行。
+    /// 菜单栏“格式”菜单用：只在当前窗口的正文有焦点时执行（菜单项按 `EditorFocus.isBodyFocused` 置灰）。
+    /// 焦点在侧栏、列表、标题里时不执行，不会悄悄改掉正文。工具栏的“格式”菜单是编辑区自己的按钮，另走
+    /// `NoteEditorController.perform`。
     @discardableResult
     public static func performInKeyWindow(_ command: EditorFormatCommand) -> Bool {
-        guard let window = NSApp.keyWindow else { return false }
-        let target: BlockTextView
-        if let editor = window.firstResponder as? BlockTextView {
-            target = editor
-        } else if window.firstResponder is NSText {
-            return false
-        } else if let editor = window.contentView.flatMap(findEditor(in:)) {
-            target = editor
-            window.makeFirstResponder(editor)
-        } else {
-            return false
-        }
-        guard target.isEditable else { return false }
-        target.perform(command)
+        guard let editor = NSApp.keyWindow?.firstResponder as? BlockTextView, editor.isEditable else { return false }
+        editor.perform(command)
         return true
-    }
-
-    private static func findEditor(in view: NSView) -> BlockTextView? {
-        if let editor = view as? BlockTextView, editor.isEditable { return editor }
-        for subview in view.subviews {
-            if let found = findEditor(in: subview) { return found }
-        }
-        return nil
     }
 
     // MARK: 选区里的段落
@@ -269,6 +249,8 @@ extension BlockTextView {
                 replacement.setAttributes(newAttrs, range: subRange)
             }
         }
+        NoteEditorDocumentMapper.applyItalicCJKSlant(
+            in: replacement, range: NSRange(location: 0, length: replacement.length))
         replaceStorageRangeWithUndo(
             range: union,
             replacement: replacement,
@@ -332,6 +314,48 @@ extension BlockTextView {
         perform(command)
     }
 
+    // MARK: 复制
+
+    /// 复制、拖出去的富文本：斜体里的中文换回原来的斜体字体。倾斜的回退字体只为显示
+    /// （`NoteEditorDocumentMapper.applyItalicCJKSlant`），RTF 存不下字体矩阵，原样写出去，
+    /// 粘贴回来就认不出是斜体了。
+    override public func writeSelection(to pboard: NSPasteboard, type: NSPasteboard.PasteboardType) -> Bool {
+        guard Self.richCopyTypes.contains(type), let storage = textStorage else {
+            return super.writeSelection(to: pboard, type: type)
+        }
+        let ranges = selectedRanges.map(\.rangeValue).filter { $0.length > 0 && NSMaxRange($0) <= storage.length }
+        guard ranges.count == 1, let range = ranges.first else { return super.writeSelection(to: pboard, type: type) }
+        var slanted = false
+        storage.enumerateAttribute(.noteItalicFont, in: range) { value, _, stop in
+            if value != nil {
+                slanted = true
+                stop.pointee = true
+            }
+        }
+        guard slanted else { return super.writeSelection(to: pboard, type: type) }
+
+        let copy = NSMutableAttributedString(attributedString: storage.attributedSubstring(from: range))
+        let whole = NSRange(location: 0, length: copy.length)
+        copy.enumerateAttribute(.noteItalicFont, in: whole) { value, subRange, _ in
+            if let italic = value as? NSFont { copy.addAttribute(.font, value: italic, range: subRange) }
+        }
+        copy.removeAttribute(.noteItalicFont, range: whole)
+        let data =
+            Self.rtfdCopyTypes.contains(type)
+            ? copy.rtfd(from: whole, documentAttributes: [:])
+            : copy.rtf(from: whole, documentAttributes: [:])
+        guard let data else { return false }
+        return pboard.setData(data, forType: type)
+    }
+
+    /// 系统复制时用的还是旧的类型名（`writablePasteboardTypes`），新旧名字都认
+    private static let rtfdCopyTypes: Set<NSPasteboard.PasteboardType> = [
+        .rtfd, NSPasteboard.PasteboardType("NeXT RTFD pasteboard type"),
+    ]
+    private static let richCopyTypes: Set<NSPasteboard.PasteboardType> = rtfdCopyTypes.union([
+        .rtf, NSPasteboard.PasteboardType("NeXT Rich Text Format v1.0 pasteboard type"),
+    ])
+
     // MARK: 粘贴
 
     /// 从别的 App 粘贴、拖进来的带格式文字：认出粗体、斜体、行内代码、下划线、删除线、链接，
@@ -382,9 +406,12 @@ extension BlockTextView {
             }
         let level = firstKind.isListLike ? info.level : 0
 
-        let string = foreign.string.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(
-            of: "\r", with: "\n")
-        let source = string == foreign.string ? foreign : NSAttributedString(string: string)
+        // 换行统一成 \n：在可变的富文本上替换，属性跟着字走，不会丢
+        let source = NSMutableAttributedString(attributedString: foreign)
+        for newline in ["\r\n", "\r"] {
+            source.mutableString.replaceOccurrences(
+                of: newline, with: "\n", options: .literal, range: NSRange(location: 0, length: source.length))
+        }
         let result = NSMutableAttributedString(string: source.string)
         let nsString = source.string as NSString
         var paragraphStart = 0
@@ -408,6 +435,7 @@ extension BlockTextView {
                 cursor = pieceEnd
             }
         }
+        NoteEditorDocumentMapper.applyItalicCJKSlant(in: result, range: NSRange(location: 0, length: result.length))
         return result
     }
 }

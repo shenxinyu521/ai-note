@@ -211,7 +211,10 @@ private struct AppShellCommands: Commands {
     @ViewBuilder
     private var formatMenu: some View {
         let note = model?.selectedNote
-        let canFormat = note?.kind == .document && note?.isTrashed == false && model?.isLoadingSelectedDetail == false
+        // 只在正文有焦点时可用：焦点在侧栏、列表、标题里时按 ⌘B 之类不改正文
+        let canFormat =
+            note?.kind == .document && note?.isTrashed == false && model?.isLoadingSelectedDetail == false
+            && EditorFocus.shared.isBodyFocused
         ForEach(Array(EditorFormatCommand.menuSections.enumerated()), id: \.offset) { index, section in
             if index > 0 { Divider() }
             ForEach(section, id: \.self) { command in
