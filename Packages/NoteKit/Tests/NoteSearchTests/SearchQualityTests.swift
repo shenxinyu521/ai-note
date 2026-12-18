@@ -27,6 +27,14 @@ struct SearchQualityTests {
     }
 
     /// 1 万篇笔记，每条查询（带高亮和摘要，取前 50 篇）都在 100 毫秒以内。数据在测试里生成，存在磁盘上的笔记库里。
+    ///
+    /// 不拿最慢的一次来判（C-23）：CI 的托管机器偶尔整机卡一下，单次查询会突然慢好几倍，
+    /// 2026-12-17 见过最慢 106、123 ms，同一次的 P95 只有 41、60 ms。现在这样判：
+    /// - 每条查询先跑一遍预热，不计入下面两条；
+    /// - 再轮流跑 5 轮（一轮把所有查询各跑一次，同一条查询的 5 次分散在不同时刻），每条查询 5 次的中位数都 < 100 ms。
+    ///   某条查询真的变慢了，每次都慢，中位数就超；机器偶尔卡一下只影响其中一两次。
+    /// - 这 5 轮合在一起的 P95 < 100 ms：查询普遍忽快忽慢也算退化。
+    /// - 连预热在内，任何一次都 < 500 ms：挡住只偶尔出现、但慢得多的退化。
     @Test func tenThousandNotesQueryUnder100Milliseconds() async throws {
         let directory = FileManager.default.temporaryDirectory.appending(component: "fts-10k-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -44,22 +52,48 @@ struct SearchQualityTests {
         #expect(try await library.repository.indexedDocumentCount() == 10_000)
 
         let queries = SearchBenchmarkCorpus.evaluationQueries().map(\.text) + ["s", "sw", "笔记本", "不存在的词"]
-        var latencies: [(String, Duration)] = []
-        for _ in 0..<3 {
-            for text in queries {
-                let elapsed = try await clock.measure { _ = try await search.search(SearchQuery(text)) }
-                latencies.append((text, elapsed))
+        let measure = { (text: String) async throws -> Duration in
+            try await clock.measure { _ = try await search.search(SearchQuery(text)) }
+        }
+        var warmUp: [Duration] = []
+        for text in queries {
+            warmUp.append(try await measure(text))
+        }
+        // samples[i]：第 i 条查询每一轮的耗时
+        let rounds = 5
+        var samples = Array(repeating: [Duration](), count: queries.count)
+        for _ in 0..<rounds {
+            for (index, text) in queries.enumerated() {
+                samples[index].append(try await measure(text))
             }
         }
-        let sorted = latencies.map(\.1).sorted()
-        let slowest = try #require(latencies.max { $0.1 < $1.1 })
+
+        let medians = samples.map { $0.sorted()[$0.count / 2] }
+        let slowest = samples.map { $0.max() ?? .zero }
+        let measured = samples.flatMap { $0 }.sorted()
+        let p95 = measured[measured.count * 95 / 100]
+        /// 最大的那个值和对应的查询
+        func worst(_ values: [Duration]) -> String {
+            let index = values.indices.max { values[$0] < values[$1] } ?? 0
+            return "\(values[index].msText)（\(queries[index])）"
+        }
         print(
             """
-            [C-12] 1 万篇：写入 \(insertTime)，建索引 \(indexTime)；\(latencies.count) 次查询 \
-            P50 \(sorted[sorted.count / 2])，P95 \(sorted[sorted.count * 95 / 100])，\
-            最慢 \(slowest.1)（\(slowest.0)）
+            [C-12] 1 万篇：写入 \(insertTime.secondsText)，建索引 \(indexTime.secondsText)；\
+            预热 \(warmUp.count) 次，最慢 \(worst(warmUp))；\
+            计时 \(measured.count) 次，P50 \(measured[measured.count / 2].msText)，P95 \(p95.msText)，\
+            最慢 \(worst(slowest))；单条查询 \(rounds) 次的中位数最慢 \(worst(medians))
             """)
-        #expect(slowest.1 < .milliseconds(100), "最慢的查询：\(slowest.0) \(slowest.1)")
+
+        for (index, text) in queries.enumerated() {
+            #expect(
+                medians[index] < .milliseconds(100),
+                "\(text) \(rounds) 次的中位数 \(medians[index].msText)，每次：\(samples[index].map(\.msText))")
+            #expect(
+                max(warmUp[index], slowest[index]) < .milliseconds(500),
+                "\(text) 预热 \(warmUp[index].msText)，计时的 \(rounds) 次最慢 \(slowest[index].msText)")
+        }
+        #expect(p95 < .milliseconds(100), "\(measured.count) 次查询的 P95：\(p95.msText)")
     }
 }
 
@@ -147,6 +181,17 @@ struct SearchIndexRecoveryTests {
             }
             #expect(try await Set(search.search(SearchQuery("块引用", limit: 100)).map(\.noteID)) == Set(ids))
         }
+    }
+}
+
+extension Duration {
+    /// 打印用：毫秒，一位小数
+    fileprivate var msText: String { String(format: "%.1f ms", milliseconds) }
+    /// 打印用：秒，一位小数
+    fileprivate var secondsText: String { String(format: "%.1f s", milliseconds / 1_000) }
+
+    private var milliseconds: Double {
+        Double(components.seconds) * 1_000 + Double(components.attoseconds) / 1e15
     }
 }
 
